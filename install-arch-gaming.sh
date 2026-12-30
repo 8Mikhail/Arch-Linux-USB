@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer "Aurora" v8.0
+#  Arch Gaming Installer "Aurora" v8.1
 #  CachyOS kernel + KDE Plasma + Btrfs/Snapper + NVIDIA + Steam/PortProton
 #  WiVRn/Pico 4 + Waywallen + CUDA + DaVinci Resolve + русский язык
 #  UEFI/GPT, /boot/efi, efibootmgr "Arch Linux" первым
+#  v8.1: фильтр repository.su, fallback-зеркала, автопочинка pacman -Syy
 # =============================================================================
 set -euo pipefail
 
@@ -18,10 +19,12 @@ info()  { echo -e "${CYN}[INFO]${RST} $*"; }
 warn()  { echo -e "${YLW}[WARN]${RST} $*"; }
 error() { echo -e "${RED}[ERROR]${RST} $*" >&2; exit 1; }
 
+# ---------- Проверки ----------
 [[ $EUID -eq 0 ]] || error "Запустите от root (Live CD)."
 [[ -d /sys/firmware/efi ]] || error "Нужен UEFI. Включите UEFI, отключите CSM."
 ping -c1 -W3 archlinux.org &>/dev/null || warn "Интернет не отвечает (iwctl / nmcli)."
 
+# ---------- Ввод ----------
 echo; info "Доступные диски:"
 lsblk -d -o NAME,SIZE,MODEL,TYPE | grep -E 'disk|NAME'; echo
 read -rp "Диск для УДАЛЕНИЯ (sda / nvme0n1): " DISK
@@ -40,17 +43,48 @@ read -rsp "Пароль root: " ROOT_PASS; echo
 read -rsp "Повторите пароль root: " ROOT_PASS2; echo
 [[ "$ROOT_PASS" == "$ROOT_PASS2" ]] || error "Пароли root не совпадают."
 
-# --- зеркала Live CD ---
+# ---------- Функция: чистка/fallback зеркал ----------
+fix_mirrors() {
+  local files=("/etc/pacman.d/mirrorlist" "/etc/pacman.d/cachyos-mirrorlist" "/etc/pacman.d/cachyos-v3-mirrorlist" "/etc/pacman.d/cachyos-v4-mirrorlist")
+  for f in "${files[@]}"; do
+    [[ -f "$f" ]] || continue
+    sed -i '/repository\.su/d' "$f" 2>/dev/null || true
+  done
+  if [[ -f /etc/pacman.d/mirrorlist ]] && ! grep -q 'mirror.yandex.ru' /etc/pacman.d/mirrorlist; then
+    cat >> /etc/pacman.d/mirrorlist <<'MIRR'
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+MIRR
+  fi
+}
+
+force_mirrorlist() {
+  cat > /etc/pacman.d/mirrorlist <<'MIRR'
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+MIRR
+}
+
+sync_with_retry() {
+  if ! pacman -Syy --noconfirm; then
+    warn "pacman -Syy упал — заменяю mirrorlist на статический fallback и повторяю"
+    force_mirrorlist
+    pacman -Syy --noconfirm || error "pacman -Syy не работает даже с fallback-зеркалами"
+  fi
+}
+
+# ---------- Зеркала Live CD ----------
 if command -v reflector &>/dev/null; then
   info "Зеркала Live CD..."
   timeout 25 reflector --country Russia --latest 15 --protocol https --sort rate \
     --save /etc/pacman.d/mirrorlist 2>/dev/null || true
-  grep -q 'mirror.yandex.ru' /etc/pacman.d/mirrorlist 2>/dev/null || \
-    echo "Server = https://mirror.yandex.ru/archlinux/\$repo/os/\$arch" >> /etc/pacman.d/mirrorlist
-  pacman -Syy --noconfirm 2>/dev/null || true
 fi
+fix_mirrors
+sync_with_retry
 
-# --- разметка GPT/UEFI ---
+# ---------- Разметка GPT/UEFI ----------
 info "Разметка $DISK..."
 parted -s "$DISK" mklabel gpt
 parted -s "$DISK" mkpart ESP fat32 1MiB 512MiB
@@ -68,7 +102,7 @@ fi
 mkfs.fat -F32 -n ESP "$PART_ESP"
 mkfs.btrfs -f -L ARCH "$PART_ROOT"
 
-# --- Btrfs subvolumes (без отдельного @snapshots) ---
+# ---------- Btrfs subvolumes (без @snapshots) ----------
 info "Создание subvolumes..."
 mount "$PART_ROOT" /mnt
 for sub in @ @home @var_log @var_cache @swap; do
@@ -85,7 +119,7 @@ mount -o "${MOUNT_OPTS},subvol=@var_cache" "$PART_ROOT" /mnt/var/cache
 mount -o "${MOUNT_OPTS},subvol=@swap" "$PART_ROOT" /mnt/swap
 mount "$PART_ESP" /mnt/boot/efi
 
-# --- база (БЕЗ ядра linux — ядро позже из CachyOS) ---
+# ---------- База (без ядра linux) ----------
 info "pacstrap (база)..."
 if ! pacstrap -K /mnt \
   base base-devel sudo \
@@ -102,7 +136,7 @@ genfstab -U /mnt >> /mnt/etc/fstab
 sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /mnt/etc/pacman.conf || true
 
 # =============================================================================
-#  /mnt/continue.sh — chroot-этап
+#  /mnt/continue.sh
 # =============================================================================
 info "Генерация /mnt/continue.sh..."
 {
@@ -149,19 +183,43 @@ usermod -aG input "${USERNAME}" || true
 sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
 grep -q '^\[multilib\]' /etc/pacman.conf || { echo "multilib не включён"; exit 1; }
 
-# ---------- Зеркала: Россия + мировые резерв ----------
-timeout 25 reflector --country Russia --latest 15 --protocol https --sort rate \
-  --save /etc/pacman.d/mirrorlist 2>/dev/null || true
-grep -q 'mirror.yandex.ru' /etc/pacman.d/mirrorlist || \
-  echo "Server = https://mirror.yandex.ru/archlinux/\$repo/os/\$arch" >> /etc/pacman.d/mirrorlist
-cat >> /etc/pacman.d/mirrorlist <<'WORLD'
-
+# ---------- Функции зеркал ----------
+fix_mirrors() {
+  local files=("/etc/pacman.d/mirrorlist" "/etc/pacman.d/cachyos-mirrorlist" "/etc/pacman.d/cachyos-v3-mirrorlist" "/etc/pacman.d/cachyos-v4-mirrorlist")
+  for f in "${files[@]}"; do
+    [[ -f "$f" ]] || continue
+    sed -i '/repository\.su/d' "$f" 2>/dev/null || true
+  done
+  if [[ -f /etc/pacman.d/mirrorlist ]] && ! grep -q 'mirror.yandex.ru' /etc/pacman.d/mirrorlist; then
+    cat >> /etc/pacman.d/mirrorlist <<'MIRR'
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
 Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
 Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
-WORLD
-pacman -Syy --noconfirm
+MIRR
+  fi
+}
+force_mirrorlist() {
+  cat > /etc/pacman.d/mirrorlist <<'MIRR'
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+MIRR
+}
+sync_with_retry() {
+  if ! pacman -Syy --noconfirm; then
+    warn "pacman -Syy упал — fallback"
+    force_mirrorlist
+    pacman -Syy --noconfirm || { echo "Syy не работает"; exit 1; }
+  fi
+}
 
-# ---------- Репозиторий CachyOS ----------
+# ---------- Зеркала ----------
+timeout 25 reflector --country Russia --latest 15 --protocol https --sort rate \
+  --save /etc/pacman.d/mirrorlist 2>/dev/null || true
+fix_mirrors
+sync_with_retry
+
+# ---------- CachyOS repo ----------
 if ! grep -q '^\[cachyos' /etc/pacman.conf; then
   info "Подключение CachyOS repo..."
   cd /tmp
@@ -172,14 +230,14 @@ if ! grep -q '^\[cachyos' /etc/pacman.conf; then
   cd /
   rm -rf /tmp/cachyos-repo /tmp/cachyos-repo.tar.xz
 fi
-grep -q '^\[cachyos' /etc/pacman.conf || { echo "CachyOS repo не настроен"; exit 1; }
-pacman -Sy --noconfirm
+fix_mirrors
+sync_with_retry
 
 # ---------- Ядро CachyOS ----------
 pacman -S --noconfirm --needed linux-cachyos linux-cachyos-headers
 mkinitcpio -P
 
-# ---------- NVIDIA (RTX 4060) + CUDA ----------
+# ---------- NVIDIA + CUDA ----------
 pacman -S --noconfirm --needed \
   nvidia-open-dkms nvidia-utils lib32-nvidia-utils \
   nvidia-settings opencl-nvidia cuda \
@@ -199,13 +257,13 @@ pacman -S --noconfirm --needed \
 
 systemctl enable sddm NetworkManager bluetooth avahi-daemon
 
-# ---------- Игровой стек ----------
+# ---------- Игры ----------
 pacman -S --noconfirm --needed \
   steam gamemode lib32-gamemode \
   mangohud lib32-mangohud gamescope \
   lutris wine wine-mono wine-gecko winetricks
 
-# ---------- Приложения и утилиты ----------
+# ---------- Приложения ----------
 pacman -S --noconfirm --needed \
   discord telegram-desktop obs-studio vlc \
   xdotool unrar sshfs gvfs-mtp python-websockets \
@@ -229,7 +287,7 @@ Section "InputClass"
 EndSection
 XKB
 
-# ---------- KDE: раскладка и русский ----------
+# ---------- KDE: раскладка/русский ----------
 runuser -u "${USERNAME}" -- env HOME="/home/${USERNAME}" bash -c '
   kwriteconfig6 --file kxkbrc --group Layout --key LayoutList "us,ru"
   kwriteconfig6 --file kxkbrc --group Layout --key Use true
@@ -242,7 +300,7 @@ runuser -u "${USERNAME}" -- env HOME="/home/${USERNAME}" bash -c '
 # ---------- NVIDIA + Wayland ----------
 sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet nvidia-drm.modeset=1"/' /etc/default/grub
 
-# ---------- GRUB (UEFI, /boot/efi) ----------
+# ---------- GRUB ----------
 grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ARCH --recheck
 grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable
 grub-mkconfig -o /boot/grub/grub.cfg
@@ -278,7 +336,7 @@ chown -R "${USERNAME}:${USERNAME}" "/home/${USERNAME}/.config/openxr"
 mkdir -p /etc/environment.d
 echo 'PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1' > /etc/environment.d/90-wivrn-openxr.conf
 
-# ---------- plasmashell: Vulkan backend ----------
+# ---------- plasmashell: Vulkan ----------
 mkdir -p "/home/${USERNAME}/.config/systemd/user/plasma-plasmashell.service.d"
 cat > "/home/${USERNAME}/.config/systemd/user/plasma-plasmashell.service.d/override.conf" <<'OVR'
 [Service]
@@ -342,7 +400,6 @@ if command -v yay &>/dev/null; then
 fi
 
 rm -f /etc/sudoers.d/99-install-temp
-
 systemctl enable AmneziaVPN.service 2>/dev/null || true
 
 # ---------- Boot-Saviour ----------
@@ -350,7 +407,7 @@ curl -L --fail -o /usr/local/sbin/grub-auto-recovery.sh \
   https://raw.githubusercontent.com/BreachFinder777/Boot-Saviour/refs/heads/main/grub-auto-recovery.sh || true
 chmod +x /usr/local/sbin/grub-auto-recovery.sh 2>/dev/null || true
 
-# ---------- continue2.sh (первая загрузка: Snapper) ----------
+# ---------- continue2.sh ----------
 {
   echo '#!/usr/bin/env bash'
   echo 'set -euo pipefail'
@@ -359,7 +416,11 @@ chmod +x /usr/local/sbin/grub-auto-recovery.sh 2>/dev/null || true
   printf 'USER_NAME=%q\n' "${USERNAME}"
   cat <<'CONT2'
 
-# root snapshot config
+# 1) Полное обновление после первой загрузки (CachyOS уже синхронизирован)
+info "Полное обновление системы..."
+pacman -Syu --noconfirm || warn "Syu завершился с предупреждениями (это норма, если версии новее)"
+
+# 2) Snapper root
 if mountpoint -q /.snapshots 2>/dev/null; then umount /.snapshots || true; fi
 if [ -e /.snapshots ]; then
   if btrfs subvolume show /.snapshots &>/dev/null; then
@@ -368,7 +429,6 @@ if [ -e /.snapshots ]; then
     rm -rf /.snapshots
   fi
 fi
-
 if ! snapper list-configs 2>/dev/null | grep -q '^root[[:space:]]'; then
   snapper -c root create-config / || warn "root config"
 fi
@@ -376,6 +436,7 @@ if ! snapper list-configs 2>/dev/null | grep -q '^home[[:space:]]'; then
   snapper -c home create-config /home || warn "home config"
 fi
 
+# 3) fstab для @/.snapshots (только если ещё нет)
 ROOT_SRC=$(findmnt -no SOURCE /)
 ROOT_UUID=$(findmnt -no UUID /)
 if ! grep -q ' /.snapshots ' /etc/fstab; then
@@ -390,22 +451,20 @@ chmod 750 /.snapshots || true
 systemctl enable --now snapper-timeline.timer || true
 systemctl enable --now snapper-cleanup.timer || true
 systemctl enable --now grub-btrfsd.service || true
-
 grub-mkconfig -o /boot/grub/grub.cfg || true
 
-# DNS
+# 4) DNS
 systemctl enable systemd-resolved || true
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf || true
 systemctl restart systemd-resolved || true
 
-# Boot-Saviour service
+# 5) Boot-Saviour
 if [ -x /usr/local/sbin/grub-auto-recovery.sh ]; then
   /usr/local/sbin/grub-auto-recovery.sh --setup-service || true
 fi
 
 systemctl disable snapper-firstboot.service 2>/dev/null || true
 rm -f "/home/${USER_NAME}/continue2.sh"
-
 info "Snapper/OpenXR/DNS настроены."
 CONT2
 } > "/home/${USERNAME}/continue2.sh"
@@ -427,7 +486,6 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 SVC
-
 systemctl enable snapper-firstboot.service
 
 echo ""
@@ -446,14 +504,13 @@ if arch-chroot /mnt /continue.sh; then
   rm -f /mnt/continue.sh
   echo
   echo "=================================================="
-  echo "  УСТАНОВКА AURORA v8.0 ЗАВЕРШЕНА. REBOOT"
+  echo "  УСТАНОВКА AURORA v8.1 ЗАВЕРШЕНА. REBOOT"
   echo "=================================================="
   echo "  1. Извлеките Live CD"
   echo "  2. reboot"
-  echo "  3. При первой загрузке continue2.sh настроит Snapper"
-  echo "     и DNS; затем удалится сам."
-  echo "  4. Если davinci-resolve не собрался — доустановите:"
-  echo "     yay -S davinci-resolve"
+  echo "  3. При первой загрузке continue2.sh обновит систему,"
+  echo "     настроит Snapper, DNS, Boot-Saviour и удалится."
+  echo "  4. Если davinci-resolve не собрался — yay -S davinci-resolve"
   echo "=================================================="
 else
   error "Сбой в /mnt/continue.sh. Отладка:
