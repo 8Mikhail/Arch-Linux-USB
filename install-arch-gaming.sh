@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer "Aurora" v8.3
+#  Arch Gaming Installer "Aurora" v8.5
 #  CachyOS kernel + KDE Plasma + Btrfs/Snapper + NVIDIA + Steam/PortProton
 #  WiVRn/Pico 4 + Waywallen + CUDA + DaVinci Resolve + русский язык
 #  UEFI/GPT, /boot/efi, efibootmgr "Arch Linux" первым
-#  v8.3: + Reinstall.sh при сбоях pacman/AUR (отложенная доустановка)
+#  v8.5: reinstall.sh (строчное имя), запрос YES/NO в Live CD
 # =============================================================================
 set -euo pipefail
 
@@ -149,8 +149,8 @@ info "Генерация /mnt/continue.sh..."
   printf 'DISK=%q\n' "$DISK"
   cat <<'BODY'
 
-# ---------- Reinstall.sh: отложенная доустановка ----------
-REINSTALL_FILE="/home/${USERNAME}/Reinstall.sh"
+# ---------- reinstall.sh: отложенная доустановка ----------
+REINSTALL_FILE="/home/${USERNAME}/reinstall.sh"
 PACMAN_FAILED=()
 AUR_FAILED=()
 
@@ -481,7 +481,7 @@ if command -v yay &>/dev/null; then
   done
   if [[ ${#AUR_FAILED[@]} -gt 0 ]]; then
     warn "Не установлены AUR-пакеты: ${AUR_FAILED[*]}"
-    warn "Запустите позже: sudo /home/${USERNAME}/Reinstall.sh"
+    warn "Запустите позже: sudo /home/${USERNAME}/reinstall.sh"
   fi
 fi
 
@@ -549,10 +549,10 @@ if [ -x /usr/local/sbin/grub-auto-recovery.sh ]; then
   /usr/local/sbin/grub-auto-recovery.sh --setup-service || true
 fi
 
-# 6) Подсказка про Reinstall.sh
-if [ -f "/home/${USER_NAME}/Reinstall.sh" ]; then
-  if grep -qE 'PACMAN_FAILED=\([^)]' "/home/${USER_NAME}/Reinstall.sh" || grep -qE 'AUR_FAILED=\([^)]' "/home/${USER_NAME}/Reinstall.sh"; then
-    info "Есть неустановленные пакеты. Запустите: sudo /home/${USER_NAME}/Reinstall.sh"
+# 6) Подсказка про reinstall.sh
+if [ -f "/home/${USER_NAME}/reinstall.sh" ]; then
+  if grep -qE 'PACMAN_FAILED=\([^)]' "/home/${USER_NAME}/reinstall.sh" || grep -qE 'AUR_FAILED=\([^)]' "/home/${USER_NAME}/reinstall.sh"; then
+    info "Есть неустановленные пакеты. Запустите: sudo /home/${USER_NAME}/reinstall.sh"
   fi
 fi
 
@@ -595,16 +595,41 @@ chmod 700 /mnt/continue.sh
 info "Выполнение: arch-chroot /mnt /continue.sh"
 if arch-chroot /mnt /continue.sh; then
   rm -f /mnt/continue.sh
+
+  # ---------- Проверка reinstall.sh ----------
+  REINSTALL_IN_CHROOT="/home/${USERNAME}/reinstall.sh"
+  REINSTALL_HOST="/mnt${REINSTALL_IN_CHROOT}"
+
+  if [[ -f "$REINSTALL_HOST" ]] && grep -qE 'PACMAN_FAILED=\([^)]|AUR_FAILED=\([^)]' "$REINSTALL_HOST"; then
+    echo
+    echo "=================================================="
+    echo "  Есть неустановленные приложения."
+    echo "  Запустить reinstall.sh? [YES/NO]"
+    echo "=================================================="
+    read -rp "Введите YES для повторной попытки: " REINSTALL_ANSWER
+    if [[ "$REINSTALL_ANSWER" == "YES" ]]; then
+      info "Запуск reinstall.sh внутри chroot..."
+      if arch-chroot /mnt /bin/bash "$REINSTALL_IN_CHROOT"; then
+        info "reinstall.sh завершён. Проверьте вывод выше."
+      else
+        warn "reinstall.sh завершился с ошибками. Проверьте вывод."
+      fi
+    else
+      info "reinstall.sh не запущен. Вы можете запустить его позже:"
+      info "  sudo ${REINSTALL_IN_CHROOT}"
+    fi
+  fi
+
   echo
   echo "=================================================="
-  echo "  УСТАНОВКА AURORA v8.3 ЗАВЕРШЕНА. REBOOT"
+  echo "  УСТАНОВКА AURORA v8.5 ЗАВЕРШЕНА. REBOOT"
   echo "=================================================="
   echo "  1. Извлеките Live CD"
   echo "  2. reboot"
   echo "  3. При первой загрузке continue2.sh обновит систему,"
   echo "     настроит Snapper, DNS, Boot-Saviour и удалится."
   echo "  4. Если что-то не установилось — запустите:"
-  echo "     sudo /home/$USERNAME/Reinstall.sh"
+  echo "     sudo /home/$USERNAME/reinstall.sh"
   echo "  5. PowerShell 7 установлен: 'pwsh --version'."
   echo "     Для PCVR Mods Installer Hub (Linux Edition):"
   echo "       - скачайте PCVR-Mods-Hub.zip с GitHub"
