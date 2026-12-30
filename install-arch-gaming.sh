@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer "Aurora" v8.1
+#  Arch Gaming Installer "Aurora" v8.3
 #  CachyOS kernel + KDE Plasma + Btrfs/Snapper + NVIDIA + Steam/PortProton
 #  WiVRn/Pico 4 + Waywallen + CUDA + DaVinci Resolve + русский язык
 #  UEFI/GPT, /boot/efi, efibootmgr "Arch Linux" первым
-#  v8.1: фильтр repository.su, fallback-зеркала, автопочинка pacman -Syy
+#  v8.3: + Reinstall.sh при сбоях pacman/AUR (отложенная доустановка)
 # =============================================================================
 set -euo pipefail
 
@@ -43,7 +43,7 @@ read -rsp "Пароль root: " ROOT_PASS; echo
 read -rsp "Повторите пароль root: " ROOT_PASS2; echo
 [[ "$ROOT_PASS" == "$ROOT_PASS2" ]] || error "Пароли root не совпадают."
 
-# ---------- Функция: чистка/fallback зеркал ----------
+# ---------- Функции зеркал ----------
 fix_mirrors() {
   local files=("/etc/pacman.d/mirrorlist" "/etc/pacman.d/cachyos-mirrorlist" "/etc/pacman.d/cachyos-v3-mirrorlist" "/etc/pacman.d/cachyos-v4-mirrorlist")
   for f in "${files[@]}"; do
@@ -58,7 +58,6 @@ Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
 MIRR
   fi
 }
-
 force_mirrorlist() {
   cat > /etc/pacman.d/mirrorlist <<'MIRR'
 Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
@@ -66,7 +65,6 @@ Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
 Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
 MIRR
 }
-
 sync_with_retry() {
   if ! pacman -Syy --noconfirm; then
     warn "pacman -Syy упал — заменяю mirrorlist на статический fallback и повторяю"
@@ -102,7 +100,7 @@ fi
 mkfs.fat -F32 -n ESP "$PART_ESP"
 mkfs.btrfs -f -L ARCH "$PART_ROOT"
 
-# ---------- Btrfs subvolumes (без @snapshots) ----------
+# ---------- Btrfs subvolumes ----------
 info "Создание subvolumes..."
 mount "$PART_ROOT" /mnt
 for sub in @ @home @var_log @var_cache @swap; do
@@ -119,7 +117,7 @@ mount -o "${MOUNT_OPTS},subvol=@var_cache" "$PART_ROOT" /mnt/var/cache
 mount -o "${MOUNT_OPTS},subvol=@swap" "$PART_ROOT" /mnt/swap
 mount "$PART_ESP" /mnt/boot/efi
 
-# ---------- База (без ядра linux) ----------
+# ---------- База ----------
 info "pacstrap (база)..."
 if ! pacstrap -K /mnt \
   base base-devel sudo \
@@ -144,11 +142,93 @@ info "Генерация /mnt/continue.sh..."
   echo 'set -euo pipefail'
   echo 'info()  { echo "[INFO] $*"; }'
   echo 'warn()  { echo "[WARN] $*" >&2; }'
+  echo 'error() { echo "[ERROR] $*" >&2; exit 1; }'
   printf 'USERNAME=%q\n' "$USERNAME"
   printf 'USER_PASS=%q\n' "$USER_PASS"
   printf 'ROOT_PASS=%q\n' "$ROOT_PASS"
   printf 'DISK=%q\n' "$DISK"
   cat <<'BODY'
+
+# ---------- Reinstall.sh: отложенная доустановка ----------
+REINSTALL_FILE="/home/${USERNAME}/Reinstall.sh"
+PACMAN_FAILED=()
+AUR_FAILED=()
+
+write_reinstall_file() {
+  cat > "$REINSTALL_FILE" <<EOF
+#!/usr/bin/env bash
+set -uo pipefail
+USER_NAME="${USERNAME}"
+PACMAN_FAILED=(${PACMAN_FAILED[*]})
+AUR_FAILED=(${AUR_FAILED[*]})
+
+info()  { echo "[INFO] \$*"; }
+warn()  { echo "[WARN] \$*" >&2; }
+
+if [[ \$EUID -ne 0 ]]; then
+  echo "Запустите от root: sudo \$0" >&2
+  exit 1
+fi
+
+pacman -Syy --noconfirm || true
+
+if [[ \${#PACMAN_FAILED[@]} -gt 0 ]]; then
+  info "Переустановка pacman-пакетов: \${PACMAN_FAILED[*]}"
+  pacman -S --needed --noconfirm "\${PACMAN_FAILED[@]}" || warn "Часть pacman-пакетов не установилась"
+fi
+
+if [[ \${#AUR_FAILED[@]} -gt 0 ]]; then
+  if ! command -v yay &>/dev/null; then
+    warn "yay не найден — AUR-пакеты пропущены"
+  else
+    info "Переустановка AUR-пакетов: \${AUR_FAILED[*]}"
+    runuser -u "\$USER_NAME" -- yay -S --needed --noconfirm "\${AUR_FAILED[@]}" || warn "Часть AUR-пакетов не установилась"
+  fi
+fi
+
+info "Готово. Проверьте вывод выше."
+EOF
+  chmod 755 "$REINSTALL_FILE"
+  chown "${USERNAME}:${USERNAME}" "$REINSTALL_FILE"
+}
+
+add_pacman_failed() {
+  local pkg="$1"
+  PACMAN_FAILED+=("$pkg")
+  write_reinstall_file
+}
+
+add_aur_failed() {
+  local pkg="$1"
+  AUR_FAILED+=("$pkg")
+  write_reinstall_file
+}
+
+pacman_install_group() {
+  local pkgs=("$@")
+  if pacman -S --noconfirm --needed "${pkgs[@]}"; then
+    return 0
+  fi
+  warn "Групповая установка не удалась — пробую по одному..."
+  for p in "${pkgs[@]}"; do
+    if pacman -Sgq "$p" &>/dev/null; then
+      while IFS= read -r gp; do
+        if ! pacman -S --noconfirm --needed "$gp"; then
+          warn "Не удалось: $gp"
+          add_pacman_failed "$gp"
+        fi
+      done < <(pacman -Sgq "$p")
+    else
+      if ! pacman -S --noconfirm --needed "$p"; then
+        warn "Не удалось: $p"
+        add_pacman_failed "$p"
+      fi
+    fi
+  done
+  return 0
+}
+
+write_reinstall_file
 
 # ---------- Локаль, время, консоль ----------
 ln -sf /usr/share/zoneinfo/Asia/Novokuznetsk /etc/localtime
@@ -233,12 +313,15 @@ fi
 fix_mirrors
 sync_with_retry
 
-# ---------- Ядро CachyOS ----------
-pacman -S --noconfirm --needed linux-cachyos linux-cachyos-headers
+# ---------- Ядро CachyOS (критично) ----------
+pacman_install_group linux-cachyos linux-cachyos-headers
+if ! pacman -Q linux-cachyos &>/dev/null; then
+  error "Критично: ядро linux-cachyos не установлено. Установка прервана."
+fi
 mkinitcpio -P
 
 # ---------- NVIDIA + CUDA ----------
-pacman -S --noconfirm --needed \
+pacman_install_group \
   nvidia-open-dkms nvidia-utils lib32-nvidia-utils \
   nvidia-settings opencl-nvidia cuda \
   mesa lib32-mesa \
@@ -246,7 +329,7 @@ pacman -S --noconfirm --needed \
   vulkan-intel lib32-vulkan-intel vulkan-tools
 
 # ---------- KDE Plasma ----------
-pacman -S --noconfirm --needed \
+pacman_install_group \
   plasma-meta sddm kde-applications \
   konsole dolphin sddm-kcm \
   networkmanager plasma-nm \
@@ -255,16 +338,16 @@ pacman -S --noconfirm --needed \
   pipewire pipewire-pulse wireplumber \
   noto-fonts noto-fonts-cjk noto-fonts-emoji
 
-systemctl enable sddm NetworkManager bluetooth avahi-daemon
+systemctl enable sddm NetworkManager bluetooth avahi-daemon || true
 
 # ---------- Игры ----------
-pacman -S --noconfirm --needed \
+pacman_install_group \
   steam gamemode lib32-gamemode \
   mangohud lib32-mangohud gamescope \
   lutris wine wine-mono wine-gecko winetricks
 
 # ---------- Приложения ----------
-pacman -S --noconfirm --needed \
+pacman_install_group \
   discord telegram-desktop obs-studio vlc \
   xdotool unrar sshfs gvfs-mtp python-websockets \
   libxcrypt-compat libc++ libc++abi
@@ -387,16 +470,19 @@ if command -v yay &>/dev/null; then
     python-gevent-eventemitter
     ttf-ms-fonts
     davinci-resolve
+    powershell-bin
   )
-  AUR_FAILED=()
   for pkg in "${AUR_PACKAGES[@]}"; do
     info "AUR: $pkg"
     if ! runuser -u "${USERNAME}" -- env HOME="/home/${USERNAME}" yay -S --noconfirm --needed "$pkg" </dev/null; then
       warn "Не удалось: $pkg"
-      AUR_FAILED+=("$pkg")
+      add_aur_failed "$pkg"
     fi
   done
-  [[ ${#AUR_FAILED[@]} -gt 0 ]] && warn "Не установлены: ${AUR_FAILED[*]}"
+  if [[ ${#AUR_FAILED[@]} -gt 0 ]]; then
+    warn "Не установлены AUR-пакеты: ${AUR_FAILED[*]}"
+    warn "Запустите позже: sudo /home/${USERNAME}/Reinstall.sh"
+  fi
 fi
 
 rm -f /etc/sudoers.d/99-install-temp
@@ -416,7 +502,7 @@ chmod +x /usr/local/sbin/grub-auto-recovery.sh 2>/dev/null || true
   printf 'USER_NAME=%q\n' "${USERNAME}"
   cat <<'CONT2'
 
-# 1) Полное обновление после первой загрузки (CachyOS уже синхронизирован)
+# 1) Полное обновление
 info "Полное обновление системы..."
 pacman -Syu --noconfirm || warn "Syu завершился с предупреждениями (это норма, если версии новее)"
 
@@ -436,7 +522,7 @@ if ! snapper list-configs 2>/dev/null | grep -q '^home[[:space:]]'; then
   snapper -c home create-config /home || warn "home config"
 fi
 
-# 3) fstab для @/.snapshots (только если ещё нет)
+# 3) fstab для @/.snapshots
 ROOT_SRC=$(findmnt -no SOURCE /)
 ROOT_UUID=$(findmnt -no UUID /)
 if ! grep -q ' /.snapshots ' /etc/fstab; then
@@ -461,6 +547,13 @@ systemctl restart systemd-resolved || true
 # 5) Boot-Saviour
 if [ -x /usr/local/sbin/grub-auto-recovery.sh ]; then
   /usr/local/sbin/grub-auto-recovery.sh --setup-service || true
+fi
+
+# 6) Подсказка про Reinstall.sh
+if [ -f "/home/${USER_NAME}/Reinstall.sh" ]; then
+  if grep -qE 'PACMAN_FAILED=\([^)]' "/home/${USER_NAME}/Reinstall.sh" || grep -qE 'AUR_FAILED=\([^)]' "/home/${USER_NAME}/Reinstall.sh"; then
+    info "Есть неустановленные пакеты. Запустите: sudo /home/${USER_NAME}/Reinstall.sh"
+  fi
 fi
 
 systemctl disable snapper-firstboot.service 2>/dev/null || true
@@ -504,13 +597,18 @@ if arch-chroot /mnt /continue.sh; then
   rm -f /mnt/continue.sh
   echo
   echo "=================================================="
-  echo "  УСТАНОВКА AURORA v8.1 ЗАВЕРШЕНА. REBOOT"
+  echo "  УСТАНОВКА AURORA v8.3 ЗАВЕРШЕНА. REBOOT"
   echo "=================================================="
   echo "  1. Извлеките Live CD"
   echo "  2. reboot"
   echo "  3. При первой загрузке continue2.sh обновит систему,"
   echo "     настроит Snapper, DNS, Boot-Saviour и удалится."
-  echo "  4. Если davinci-resolve не собрался — yay -S davinci-resolve"
+  echo "  4. Если что-то не установилось — запустите:"
+  echo "     sudo /home/$USERNAME/Reinstall.sh"
+  echo "  5. PowerShell 7 установлен: 'pwsh --version'."
+  echo "     Для PCVR Mods Installer Hub (Linux Edition):"
+  echo "       - скачайте PCVR-Mods-Hub.zip с GitHub"
+  echo "       - распакуйте и запустите ./Core/Utils/pcvr-hub"
   echo "=================================================="
 else
   error "Сбой в /mnt/continue.sh. Отладка:
