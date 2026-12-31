@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Aurora v9.0 — Portable Arch Gaming System
+# Aurora v9.0.1 — Portable Arch Gaming System
 # Target: external USB SSD, UEFI/GPT, Btrfs, optional LUKS2, KDE Plasma,
 #         CachyOS generic kernel + Arch fallback kernel, Snapper, GRUB fallback,
 #         NVIDIA/AMD/Intel userspace, Steam, WiVRn, CUDA, Zsh + Oh My Zsh.
@@ -15,7 +15,7 @@ setfont cyr-sun16 2>/dev/null || true
 
 umask 022
 
-VERSION="9.0"
+VERSION="9.0.1"
 MAPPER_NAME="aurora_crypt"
 MOUNT_ROOT="/mnt"
 TOP_MOUNT="/run/aurora-btrfs-top"
@@ -124,17 +124,87 @@ command -v loadkeys >/dev/null 2>&1 && loadkeys us || true
 [[ -d /sys/firmware/efi ]] || die "Live USB загружен не в UEFI. Перезагрузитесь в UEFI-режиме и отключите CSM."
 [[ ! -e "$MOUNT_ROOT" || ! -L "$MOUNT_ROOT" ]] || die "$MOUNT_ROOT неожиданно является ссылкой."
 mountpoint -q "$MOUNT_ROOT" && die "$MOUNT_ROOT уже смонтирован. Размонтируйте его перед запуском."
-require_cmds script lsblk parted partprobe udevadm wipefs mkfs.fat mkfs.btrfs btrfs pacstrap genfstab arch-chroot cryptsetup blkid blockdev
+require_cmds script lsblk parted partprobe udevadm wipefs mkfs.fat mkfs.btrfs btrfs pacstrap genfstab arch-chroot cryptsetup blkid blockdev curl
 
 info "Aurora v$VERSION — установщик переносной системы на внешний SSD."
 info "Лог установки: $LOG_FILE"
 info "Проверьте, что Live USB подключён отдельно от целевого SSD."
 
 if command -v timedatectl >/dev/null 2>&1; then timedatectl set-ntp true || true; fi
-if command -v reflector >/dev/null 2>&1; then
-    info "Обновляю список зеркал Arch Linux..."
-    timeout 40 reflector --latest 20 --protocol https --sort rate --save /etc/pacman.d/mirrorlist || warn "Reflector не обновил зеркала; оставляю текущий mirrorlist."
+# Russia-first Arch mirror configuration. Reflector ranks current Russian HTTPS
+# mirrors first; known Russian mirrors and global HTTPS mirrors are retained as
+# fallbacks so one unavailable regional mirror cannot block installation.
+configure_arch_mirrors() {
+    local generated="/tmp/aurora-arch-mirrorlist.$$"
+    local global_generated="/tmp/aurora-arch-global.$$"
+    local count=0
+    : > "$generated"
+    : > "$global_generated"
+
+    if command -v reflector >/dev/null 2>&1; then
+        info "Ищу быстрые и синхронизированные HTTPS-зеркала Arch в России..."
+        timeout 55 reflector --country Russia --latest 20 --protocol https \
+            --age 24 --completion-percent 95 --sort rate --save "$generated" \
+            || warn "Reflector не смог получить российские зеркала; использую резервный список."
+        count="$(grep -c '^Server[[:space:]]*=' "$generated" 2>/dev/null || true)"
+        if (( count < 2 )); then
+            warn "Найдено меньше двух российских зеркал; подбираю международные HTTPS-зеркала."
+            timeout 55 reflector --latest 30 --protocol https --age 24 \
+                --completion-percent 95 --sort rate --save "$global_generated" || true
+        fi
+    fi
+
+    {
+        echo '# Aurora: Russia-first, HTTPS-only. Reflector results are first.'
+        grep '^Server[[:space:]]*=' "$generated" 2>/dev/null || true
+        echo '# Russian HTTPS fallbacks.'
+        cat <<'RU_ARCH_MIRRORS'
+Server = https://mirror.kamtv.ru/archlinux/$repo/os/$arch
+Server = https://mirror.nw-sys.ru/archlinux/$repo/os/$arch
+Server = https://mirror.cachy-arch.ru/archlinux/$repo/os/$arch
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+RU_ARCH_MIRRORS
+        echo '# Global HTTPS fallbacks.'
+        grep '^Server[[:space:]]*=' "$global_generated" 2>/dev/null || true
+        cat <<'GLOBAL_ARCH_MIRRORS'
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+GLOBAL_ARCH_MIRRORS
+    } | awk '!seen[$0]++' > /etc/pacman.d/mirrorlist
+
+    rm -f "$generated" "$global_generated"
+    grep -q '^Server[[:space:]]*=' /etc/pacman.d/mirrorlist \
+        || die "Не удалось сформировать /etc/pacman.d/mirrorlist."
+    info "Порядок Arch-зеркал: быстрые российские → российские fallback → международные HTTPS."
+    awk '/^Server[[:space:]]*=/ { print; if (++n == 8) exit }' /etc/pacman.d/mirrorlist
+}
+configure_arch_mirrors
+
+# Verify Arch mirrors before asking for the destructive disk confirmation.
+# If Russia-first endpoints fail, retry using a freshly ranked global HTTPS list.
+info "Проверяю доступность зеркал Arch до разметки SSD..."
+if ! pacman -Syy --noconfirm; then
+    warn "Российский список не прошёл синхронизацию. Переключаюсь на международные HTTPS-зеркала."
+    global_retry="/tmp/aurora-arch-global-retry.$$"
+    : > "$global_retry"
+    if command -v reflector >/dev/null 2>&1; then
+        timeout 55 reflector --latest 40 --protocol https --age 48 \
+            --completion-percent 90 --sort rate --save "$global_retry" || true
+    fi
+    {
+        echo '# Aurora fallback: globally ranked HTTPS mirrors.'
+        grep '^Server[[:space:]]*=' "$global_retry" 2>/dev/null || true
+        cat <<'GLOBAL_RETRY_MIRRORS'
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+GLOBAL_RETRY_MIRRORS
+    } | awk '!seen[$0]++' > /etc/pacman.d/mirrorlist
+    rm -f "$global_retry"
+    pacman -Syy --noconfirm || die "Не удалось синхронизировать Arch-репозитории ни через российские, ни через международные зеркала. SSD ещё не размечался. Проверьте сеть и повторите запуск."
 fi
+
 set_pacman_flag() {
     local file="$1" flag="$2"
     if grep -qE "^[[:space:]]*#?[[:space:]]*${flag}([[:space:]]|$)" "$file"; then
@@ -409,11 +479,50 @@ sed -i -E 's/^COMPRESSION=.*/COMPRESSION="zstd"/' /etc/mkinitcpio.conf
 # auto-selects CPU-specific tiers and installs the CachyOS pacman fork; both
 # behaviors are deliberately avoided for this portable Arch installation.
 info "Подключаю только универсальный CachyOS x86_64 repository..."
-pacman-key --recv-keys F3B607488DB35A47 --keyserver keyserver.ubuntu.com
+if ! pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keyserver.ubuntu.com; then
+    warn "Основной OpenPGP keyserver недоступен; пробую резервный keyserver."
+    pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keys.openpgp.org \
+        || die "Не удалось получить ключ подписи CachyOS."
+fi
 pacman-key --lsign-key F3B607488DB35A47
+
+# Download CachyOS bootstrap packages from several mirrors instead of relying
+# on mirror.cachyos.org as a single point of failure. Package versions follow
+# the current official CachyOS manual installation instructions.
+CACHY_BOOTSTRAP_DIR="/tmp/aurora-cachyos-bootstrap"
+mkdir -p "$CACHY_BOOTSTRAP_DIR"
+CACHY_BOOTSTRAP_MIRRORS=(
+    "https://wan.metrosg.ru/cachyos/repo/x86_64/cachyos"
+    "https://us.cachyos.org/repo/x86_64/cachyos"
+    "https://mirror.krfoss.org/cachyos/repo/x86_64/cachyos"
+    "https://mirror.limda.net/cachy/repo/x86_64/cachyos"
+    "https://mirror.pileus.kr/cachyos/repo/x86_64/cachyos"
+    "https://mirror.rosely.me/cachyos/repo/x86_64/cachyos"
+    "https://mirrors.logal.dev/cachyos/repo/x86_64/cachyos"
+    "https://mirror.cachyos.org/repo/x86_64/cachyos"
+)
+download_cachy_bootstrap() {
+    local filename="$1" base
+    for base in "${CACHY_BOOTSTRAP_MIRRORS[@]}"; do
+        info "Загружаю $filename с $base ..."
+        if curl --fail --location --silent --show-error \
+            --connect-timeout 12 --max-time 180 --retry 1 \
+            "$base/$filename" -o "$CACHY_BOOTSTRAP_DIR/$filename"; then
+            return 0
+        fi
+        warn "Зеркало $base не отдало $filename; переключаюсь на следующее."
+        rm -f "$CACHY_BOOTSTRAP_DIR/$filename"
+    done
+    return 1
+}
+download_cachy_bootstrap cachyos-keyring-20240331-1-any.pkg.tar.zst \
+    || die "Не удалось скачать cachyos-keyring ни с одного зеркала."
+download_cachy_bootstrap cachyos-mirrorlist-27-1-any.pkg.tar.zst \
+    || die "Не удалось скачать cachyos-mirrorlist ни с одного зеркала."
 pacman -U --noconfirm \
-  https://mirror.cachyos.org/repo/x86_64/cachyos/cachyos-keyring-20240331-1-any.pkg.tar.zst \
-  https://mirror.cachyos.org/repo/x86_64/cachyos/cachyos-mirrorlist-27-1-any.pkg.tar.zst
+    "$CACHY_BOOTSTRAP_DIR/cachyos-keyring-20240331-1-any.pkg.tar.zst" \
+    "$CACHY_BOOTSTRAP_DIR/cachyos-mirrorlist-27-1-any.pkg.tar.zst"
+rm -rf "$CACHY_BOOTSTRAP_DIR"
 
 if grep -qE '^[[:space:]]*#?[[:space:]]*Architecture[[:space:]]*=' /etc/pacman.conf; then
     sed -i -E 's/^[[:space:]]*#?[[:space:]]*Architecture[[:space:]]*=.*/Architecture = x86_64/' /etc/pacman.conf
@@ -428,6 +537,24 @@ if ! grep -q '^\[cachyos\]' /etc/pacman.conf; then
 Include = /etc/pacman.d/cachyos-mirrorlist
 CACHY_REPO
 fi
+
+# Russia-first CachyOS mirrors. wan.metrosg.ru is currently reported healthy;
+# healthy international mirrors follow, then partially synced Russian mirrors.
+cat > /etc/pacman.d/cachyos-mirrorlist <<'CACHY_MIRRORS'
+# Aurora Russia-first CachyOS mirror order.
+Server = https://wan.metrosg.ru/cachyos/repo/$arch/$repo
+# International mirrors currently reported healthy by CachyOS mirror dashboard.
+Server = https://us.cachyos.org/repo/$arch/$repo
+Server = https://mirror.krfoss.org/cachyos/repo/$arch/$repo
+Server = https://mirror.limda.net/cachy/repo/$arch/$repo
+Server = https://mirror.pileus.kr/cachyos/repo/$arch/$repo
+Server = https://mirror.rosely.me/cachyos/repo/$arch/$repo
+Server = https://mirrors.logal.dev/cachyos/repo/$arch/$repo
+# Russian mirrors reported partially synced; keep only as last-resort fallback.
+Server = https://archlinux.gay/cachy/repo/$arch/$repo
+Server = https://mirror.cachy-arch.ru/cachyos/repo/$arch/$repo
+CACHY_MIRRORS
+
 pacman -Syy --noconfirm
 pacman -Syu --noconfirm
 
