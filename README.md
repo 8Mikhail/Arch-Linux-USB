@@ -6,6 +6,6 @@
 ### Установка (из Live CD Arch в UEFI, нужен интернет)
 
 ```bash
-curl -LO https://raw.githubusercontent.com/8Mikhail/Arch-Linux-USB/main/install-arch-gaming.sh
-chmod +x install-arch-gaming.sh
-./install-arch-gaming.sh
+curl -LO https://raw.githubusercontent.com/8Mikhail/Arch-Linux-USB/main/aurora.sh
+chmod +x aurora.sh
+./aurora.sh
