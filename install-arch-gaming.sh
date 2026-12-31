@@ -1,11 +1,10 @@
-
 #!/usr/bin/env bash
 # =============================================================================
-#  Arch Gaming Installer "Aurora" v8.5
+#  Arch Gaming Installer "Aurora" v8.5-r2
 #  CachyOS kernel + KDE Plasma + Btrfs/Snapper + NVIDIA + Steam/PortProton
 #  WiVRn/Pico 4 + Waywallen + CUDA + DaVinci Resolve + русский язык
 #  UEFI/GPT, /boot/efi, efibootmgr "Arch Linux" первым
-#  v8.5: reinstall.sh (строчное имя), запрос YES/NO в Live CD
+#  v8.5-r2: fixes, progress TTY, measured mirrors, USB safeguards
 # =============================================================================
 set -euo pipefail
 
@@ -14,7 +13,35 @@ setfont cyr-sun16 2>/dev/null || true
 
 RED=$'\e[31m'; GRN=$'\e[32m'; YLW=$'\e[33m'; CYN=$'\e[36m'; RST=$'\e[0m'
 LOG_FILE="/tmp/arch_install_$(date +%Y%m%d_%H%M%S).log"
-exec > >(tee -a "$LOG_FILE") 2>&1
+
+# Сохраняем настоящий TTY через util-linux script: pacman/yay показывают
+# индикаторы прогресса только при наличии терминала. script пишет лог и
+# одновременно оставляет интерактивный терминал доступным.
+if [[ -z "${AURORA_SCRIPT_SESSION:-}" ]] && command -v script &>/dev/null; then
+  export AURORA_SCRIPT_SESSION=1 LOG_FILE
+  SCRIPT_SELF=$(readlink -f -- "$0")
+  SCRIPT_COMMAND=$(printf 'bash %q' "$SCRIPT_SELF")
+  exec script -q -e -f -c "$SCRIPT_COMMAND" "$LOG_FILE"
+fi
+if [[ -z "${AURORA_SCRIPT_SESSION:-}" ]]; then
+  warn_log="util-linux script не найден: логирование отключено, чтобы не терять TTY-прогресс pacman/yay."
+  printf '[WARN] %s\n' "$warn_log" >&2
+fi
+
+# Включаем цвет и индикатор прогресса pacman в Live CD.
+enable_pacman_progress() {
+  local conf="$1"
+  [[ -f "$conf" ]] || return 0
+  grep -qE '^[[:space:]]*Color([[:space:]]|$)' "$conf" ||
+    sed -i '/^\[options\]/a Color' "$conf"
+  grep -qE '^[[:space:]]*ILoveCandy([[:space:]]|$)' "$conf" ||
+    sed -i '/^\[options\]/a ILoveCandy' "$conf"
+}
+if [[ $EUID -ne 0 ]]; then
+  printf '[ERROR] Запустите от root (Live CD).\n' >&2
+  exit 1
+fi
+enable_pacman_progress /etc/pacman.conf
 
 info()  { echo -e "${CYN}[INFO]${RST} $*"; }
 warn()  { echo -e "${YLW}[WARN]${RST} $*"; }
@@ -25,65 +52,183 @@ error() { echo -e "${RED}[ERROR]${RST} $*" >&2; exit 1; }
 [[ -d /sys/firmware/efi ]] || error "Нужен UEFI. Включите UEFI, отключите CSM."
 ping -c1 -W3 archlinux.org &>/dev/null || warn "Интернет не отвечает (iwctl / nmcli)."
 
+# ---------- Безопасность USB и функции зеркал ----------
+get_parent_disk() {
+  local dev="$1" parent
+  [[ -b "$dev" ]] || return 1
+  parent=$(lsblk -ndo PKNAME "$dev" 2>/dev/null | head -n1)
+  if [[ -n "$parent" ]]; then
+    printf '/dev/%s\n' "$parent"
+  else
+    lsblk -ndo NAME "$dev" | head -n1 | sed 's#^#/dev/#'
+  fi
+}
+
+# Не позволяем случайно стереть USB-носитель, с которого загружен Archiso.
+LIVE_DISK=""
+for live_mount in /run/archiso/bootmnt /run/archiso/airootfs; do
+  live_src=$(findmnt -nro SOURCE --target "$live_mount" 2>/dev/null | head -n1 || true)
+  live_src=${live_src%%[*}
+  if [[ "$live_src" == /dev/* ]]; then
+    LIVE_DISK=$(get_parent_disk "$live_src" 2>/dev/null || true)
+    [[ -n "$LIVE_DISK" ]] && break
+  fi
+done
+
 # ---------- Ввод ----------
 echo; info "Доступные диски:"
-lsblk -d -o NAME,SIZE,MODEL,TYPE | grep -E 'disk|NAME'; echo
-read -rp "Диск для УДАЛЕНИЯ (sda / nvme0n1): " DISK
+lsblk -e7 -o NAME,SIZE,MODEL,TRAN,TYPE,MOUNTPOINTS
+echo
+read -rp "Диск для УДАЛЕНИЯ (например sda / nvme0n1): " DISK
 DISK="/dev/${DISK#/dev/}"
 [[ -b "$DISK" ]] || error "Устройство $DISK не найдено."
+[[ "$(lsblk -ndo TYPE "$DISK")" == "disk" ]] || error "$DISK не является целым диском. Выберите диск, а не раздел."
+if [[ -n "$LIVE_DISK" && "$DISK" == "$LIVE_DISK" ]]; then
+  error "$DISK — носитель, с которого загружен Live CD. Стирание запрещено."
+fi
+if lsblk -nrpo MOUNTPOINT "$DISK" | grep -q '[^[:space:]]'; then
+  error "На $DISK есть смонтированные разделы. Размонтируйте их и запустите установщик заново."
+fi
 warn "ВСЕ ДАННЫЕ НА $DISK БУДУТ УНИЧТОЖЕНЫ!"
 read -rp "Введите YES заглавными: " CONFIRM
 [[ "$CONFIRM" == "YES" ]] || error "Отменено."
 
 read -rp "Имя пользователя (латиница): " USERNAME
-[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || error "Некорректное имя."
+[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || error "Некорректное имя. Используйте латиницу, цифры, _ или -; первый символ — буква или _."
+(( ${#USERNAME} <= 32 )) || error "Имя пользователя не должно быть длиннее 32 символов."
 read -rsp "Пароль $USERNAME: " USER_PASS; echo
 read -rsp "Повторите пароль $USERNAME: " USER_PASS2; echo
+[[ -n "$USER_PASS" ]] || error "Пароль пользователя не может быть пустым."
 [[ "$USER_PASS" == "$USER_PASS2" ]] || error "Пароли не совпадают."
 read -rsp "Пароль root: " ROOT_PASS; echo
 read -rsp "Повторите пароль root: " ROOT_PASS2; echo
+[[ -n "$ROOT_PASS" ]] || error "Пароль root не может быть пустым."
 [[ "$ROOT_PASS" == "$ROOT_PASS2" ]] || error "Пароли root не совпадают."
+
+# ---------- Диагностика USB/xHCI до любых операций записи ----------
+if dmesg --color=never 2>/dev/null | grep -Eiq 'xhci_hcd.*(error|timeout|not responding|host controller died)|Buffer I/O error|I/O error, dev'; then
+  warn "В журнале ядра уже есть USB/xHCI или I/O ошибки. Это может быть флешка Live CD, порт, кабель, питание, накопитель или USB-контроллер."
+  warn "Скрипт не может универсально исправить сбой xHCI: параметр quirks без точного PCI ID/лога может усугубить проблему."
+  warn "Проверьте: dmesg -T; lsblk -o NAME,MODEL,SERIAL,TRAN,SIZE,MOUNTPOINTS; smartctl -a /dev/ЦЕЛЕВОЙ_ДИСК (если поддерживается)."
+  read -rp "Продолжить несмотря на предупреждения? Введите YES: " USB_CONTINUE
+  [[ "$USB_CONTINUE" == "YES" ]] || error "Установка остановлена из-за ошибок USB/I/O."
+fi
 
 # ---------- Функции зеркал ----------
 fix_mirrors() {
-  local files=("/etc/pacman.d/mirrorlist" "/etc/pacman.d/cachyos-mirrorlist" "/etc/pacman.d/cachyos-v3-mirrorlist" "/etc/pacman.d/cachyos-v4-mirrorlist")
-  for f in "${files[@]}"; do
+  local f
+  for f in /etc/pacman.d/mirrorlist /etc/pacman.d/cachyos-mirrorlist \
+           /etc/pacman.d/cachyos-v3-mirrorlist /etc/pacman.d/cachyos-v4-mirrorlist; do
     [[ -f "$f" ]] || continue
     sed -i '/repository\.su/d' "$f" 2>/dev/null || true
   done
-  if [[ -f /etc/pacman.d/mirrorlist ]] && ! grep -q 'mirror.yandex.ru' /etc/pacman.d/mirrorlist; then
-    cat >> /etc/pacman.d/mirrorlist <<'MIRR'
-Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
-Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
-Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
-MIRR
-  fi
 }
-force_mirrorlist() {
+
+write_fallback_mirrors() {
   cat > /etc/pacman.d/mirrorlist <<'MIRR'
 Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
-Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
 Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+Server = https://ord.mirror.rackspace.com/archlinux/$repo/os/$arch
 MIRR
 }
+
 sync_with_retry() {
   if ! pacman -Syy --noconfirm; then
-    warn "pacman -Syy упал — заменяю mirrorlist на статический fallback и повторяю"
-    force_mirrorlist
-    pacman -Syy --noconfirm || error "pacman -Syy не работает даже с fallback-зеркалами"
+    warn "pacman -Syy не сработал — переключаюсь на резервные зеркала."
+    write_fallback_mirrors
+    pacman -Syy --noconfirm || error "Не удалось синхронизировать базы даже с резервными зеркалами. Лог: $LOG_FILE"
   fi
 }
 
-# ---------- Зеркала Live CD ----------
-if command -v reflector &>/dev/null; then
-  info "Зеркала Live CD..."
-  timeout 25 reflector --country Russia --latest 15 --protocol https --sort rate \
-    --save /etc/pacman.d/mirrorlist 2>/dev/null || true
-fi
+# ---------- Автоподбор быстрых зеркал ДО pacstrap ----------
+select_fast_mirrors() {
+  local tmp ranked countries selected=0
+  tmp=$(mktemp /tmp/aurora-mirrors.XXXXXX)
+  ranked=$(mktemp /tmp/aurora-ranked.XXXXXX)
+  # Для России включены ближайшие европейские регионы; реальные скорости
+  # измеряются из текущей сети, а не выводятся только из географии.
+  countries="Russia,Finland,Poland,Germany,Netherlands,Sweden,France,Estonia,Latvia,Lithuania"
+
+  info "Подбираю актуальные HTTPS-зеркала (Россия и ближайшие страны)..."
+  if ! command -v reflector &>/dev/null; then
+    warn "Reflector отсутствует в Live ISO. Пробую получить официальный список зеркал через Arch Linux API."
+    if command -v curl &>/dev/null && curl -4fsSL --connect-timeout 8 --max-time 25 \
+      'https://archlinux.org/mirrorlist/?country=RU&country=FI&country=PL&country=DE&country=NL&country=SE&country=EE&country=LV&country=LT&protocol=https&ip_version=4' \
+      | sed 's/^#Server/Server/' > "$tmp" && grep -q '^Server = https://' "$tmp"; then
+      selected=1
+    fi
+  else
+    if timeout 100 reflector --country "$countries" --latest 30 --age 24 \
+      --protocol https --ipv4 --sort rate --save "$tmp" 2>/dev/null \
+      && grep -q '^Server = https://' "$tmp"; then
+      selected=1
+    fi
+  fi
+
+  # Если в региональном наборе нет доступных зеркал — берём глобальный список.
+  if [[ "$selected" -eq 0 ]] && command -v reflector &>/dev/null; then
+    warn "Региональный список пуст/недоступен. Ищу быстрые зеркала по всему миру..."
+    if timeout 100 reflector --latest 30 --age 24 --protocol https --ipv4 \
+      --sort rate --save "$tmp" 2>/dev/null && grep -q '^Server = https://' "$tmp"; then
+      selected=1
+    elif timeout 100 reflector --latest 30 --protocol https --ipv4 \
+      --sort rate --save "$tmp" 2>/dev/null && grep -q '^Server = https://' "$tmp"; then
+      selected=1
+    fi
+  fi
+
+  if [[ "$selected" -eq 1 ]]; then
+    # Измеряем доступность и скорость из сети пользователя. rankmirrors
+    # намеренно не используем: его поведение с HTTPS зависит от версии.
+    local speed_file="${ranked}.speed" url line speed
+    : > "$speed_file"
+    if command -v curl &>/dev/null; then
+      info "Проверяю скорость core.db (до 15 зеркал, до 10 секунд на каждое)..."
+      while IFS= read -r line; do
+        [[ "$line" =~ ^Server[[:space:]]*=[[:space:]]*(https://.*)$ ]] || continue
+        url="${BASH_REMATCH[1]}"
+        url="${url//\$repo/core}"
+        url="${url//\$arch/x86_64}"
+        speed=$(curl -4fsSL --range 0-262143 --connect-timeout 4 --max-time 10 \
+          -o /dev/null -w '%{speed_download}' "${url%/}/core.db" 2>/dev/null || printf '0')
+        if [[ "$speed" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v n="$speed" 'BEGIN { exit !(n > 0) }'; then
+          printf '%s\t%s\n' "$speed" "$line" >> "$speed_file"
+        fi
+      done < <(grep -E '^Server[[:space:]]*=[[:space:]]*https://' "$tmp" | head -15)
+    fi
+    if [[ -s "$speed_file" ]]; then
+      sort -rn -k1,1 "$speed_file" | cut -f2- > "$ranked"
+      install -m 644 "$ranked" /etc/pacman.d/mirrorlist
+    else
+      warn "Локальный тест скорости не дал результатов; сохраняю список Reflector/API."
+      install -m 644 "$tmp" /etc/pacman.d/mirrorlist
+    fi
+    rm -f "$speed_file"
+  else
+    warn "Автоподбор зеркал не удался. Использую резервный список."
+    write_fallback_mirrors
+  fi
+
+  rm -f "$tmp" "$ranked"
+  info "Итоговые зеркала (первые 10):"
+  grep '^Server = ' /etc/pacman.d/mirrorlist | head -10 || true
+}
+
+select_fast_mirrors
 fix_mirrors
 sync_with_retry
 
+# Отключаем USB autosuspend в Live-среде на время установки. Это может
+# предотвратить часть сбоев энергосбережения USB, но не лечит неисправную
+# флешку, кабель, порт или сам xHCI-контроллер.
+if [[ -w /sys/module/usbcore/parameters/autosuspend ]]; then
+  echo -1 > /sys/module/usbcore/parameters/autosuspend || true
+fi
+
 # ---------- Разметка GPT/UEFI ----------
+[[ -f /etc/pacman.d/mirrorlist ]] && grep -Eq '^Server[[:space:]]*=[[:space:]]*https://' /etc/pacman.d/mirrorlist \
+  || error "Нет ни одного HTTPS-зеркала. Разметка диска отменена."
+mountpoint -q /mnt && error "/mnt уже смонтирован. Размонтируйте его перед запуском установщика."
 info "Разметка $DISK..."
 parted -s "$DISK" mklabel gpt
 parted -s "$DISK" mkpart ESP fat32 1MiB 512MiB
@@ -92,11 +237,10 @@ parted -s "$DISK" mkpart primary btrfs 512MiB 100%
 partprobe "$DISK" || true
 udevadm settle || true
 
-if [[ "$DISK" == *"nvme"* ]]; then
-  PART_ESP="${DISK}p1"; PART_ROOT="${DISK}p2"
-else
-  PART_ESP="${DISK}1";  PART_ROOT="${DISK}2"
-fi
+mapfile -t DISK_PARTITIONS < <(lsblk -nrpo PATH,TYPE "$DISK" | awk '$2 == "part" {print $1}')
+[[ ${#DISK_PARTITIONS[@]} -eq 2 ]] || error "Не удалось однозначно определить два созданных раздела на $DISK."
+PART_ESP="${DISK_PARTITIONS[0]}"
+PART_ROOT="${DISK_PARTITIONS[1]}"
 
 mkfs.fat -F32 -n ESP "$PART_ESP"
 mkfs.btrfs -f -L ARCH "$PART_ROOT"
@@ -125,14 +269,22 @@ if ! pacstrap -K /mnt \
   btrfs-progs \
   linux-firmware amd-ucode intel-ucode \
   networkmanager bluez bluez-utils \
-  nano vim git curl wget \
+  nano vim git curl wget kbd dosfstools \
   reflector snapper snap-pac grub-btrfs inotify-tools \
   efibootmgr grub os-prober; then
-  error "pacstrap упал. Проверьте интернет и зеркала."
+  error "pacstrap завершился с ошибкой. Проверьте dmesg (USB/xHCI/I/O), целевой диск и зеркала. Лог: $LOG_FILE"
 fi
 
+# Переносим подобранные в Live CD зеркала в установленную систему.
+install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist
+
 genfstab -U /mnt >> /mnt/etc/fstab
-sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /mnt/etc/pacman.conf || true
+if grep -q '^#\?ParallelDownloads' /mnt/etc/pacman.conf; then
+  sed -i 's/^#\?ParallelDownloads.*/ParallelDownloads = 10/' /mnt/etc/pacman.conf
+else
+  sed -i '/^\[options\]/a ParallelDownloads = 10' /mnt/etc/pacman.conf
+fi
+enable_pacman_progress /mnt/etc/pacman.conf
 
 # =============================================================================
 #  /mnt/continue1.sh
@@ -141,6 +293,7 @@ info "Генерация /mnt/continue1.sh..."
 {
   echo '#!/usr/bin/env bash'
   echo 'set -euo pipefail'
+  echo 'trap "rm -f /etc/sudoers.d/99-install-temp" EXIT'
   echo 'info()  { echo "[INFO] $*"; }'
   echo 'warn()  { echo "[WARN] $*" >&2; }'
   echo 'error() { echo "[ERROR] $*" >&2; exit 1; }'
@@ -180,10 +333,14 @@ fi
 
 if [[ \${#AUR_FAILED[@]} -gt 0 ]]; then
   if ! command -v yay &>/dev/null; then
-    warn "yay не найден — AUR-пакеты пропущены"
-  else
+    warn "yay не найден — пробую собрать yay-bin автоматически"
+    runuser -u "\$USER_NAME" -- bash -c 'cd /tmp && rm -rf yay-bin && git clone https://aur.archlinux.org/yay-bin.git && cd yay-bin && makepkg -si --noconfirm' || true
+  fi
+  if command -v yay &>/dev/null; then
     info "Переустановка AUR-пакетов: \${AUR_FAILED[*]}"
     runuser -u "\$USER_NAME" -- yay -S --needed --noconfirm "\${AUR_FAILED[@]}" || warn "Часть AUR-пакетов не установилась"
+  else
+    warn "yay всё ещё недоступен. Установите yay-bin вручную и повторите запуск reinstall.sh."
   fi
 fi
 
@@ -229,11 +386,9 @@ pacman_install_group() {
   return 0
 }
 
-write_reinstall_file
-
 # ---------- Локаль, время, консоль ----------
 ln -sf /usr/share/zoneinfo/Asia/Novokuznetsk /etc/localtime
-hwclock --systohc
+hwclock --systohc || warn "Не удалось синхронизировать аппаратные часы; продолжаю."
 sed -i 's/^#ru_RU.UTF-8 UTF-8/ru_RU.UTF-8 UTF-8/' /etc/locale.gen
 sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 locale-gen
@@ -256,34 +411,36 @@ echo "root:${ROOT_PASS}" | chpasswd
 if ! id -u "${USERNAME}" &>/dev/null; then
   useradd -m -G wheel -s /bin/bash "${USERNAME}"
 fi
+install -d -m 750 -o "${USERNAME}" -g "${USERNAME}" "/home/${USERNAME}"
 echo "${USERNAME}:${USER_PASS}" | chpasswd
-sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /etc/sudoers
+cat > /etc/sudoers.d/10-wheel <<'SUDOERS'
+%wheel ALL=(ALL:ALL) ALL
+SUDOERS
+chmod 440 /etc/sudoers.d/10-wheel
+visudo -cf /etc/sudoers >/dev/null || error "Ошибка конфигурации sudoers."
 usermod -aG input "${USERNAME}" || true
 
+# Теперь домашний каталог уже существует — создаём начальный reinstall.sh.
+write_reinstall_file
+
 # ---------- Multilib ----------
-sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
+sed -i '/^#\[multilib\]/,/^#Include/{s/^#//;}' /etc/pacman.conf
 grep -q '^\[multilib\]' /etc/pacman.conf || { echo "multilib не включён"; exit 1; }
 
 # ---------- Функции зеркал ----------
 fix_mirrors() {
-  local files=("/etc/pacman.d/mirrorlist" "/etc/pacman.d/cachyos-mirrorlist" "/etc/pacman.d/cachyos-v3-mirrorlist" "/etc/pacman.d/cachyos-v4-mirrorlist")
-  for f in "${files[@]}"; do
+  local f
+  for f in /etc/pacman.d/mirrorlist /etc/pacman.d/cachyos-mirrorlist \
+           /etc/pacman.d/cachyos-v3-mirrorlist /etc/pacman.d/cachyos-v4-mirrorlist; do
     [[ -f "$f" ]] || continue
     sed -i '/repository\.su/d' "$f" 2>/dev/null || true
   done
-  if [[ -f /etc/pacman.d/mirrorlist ]] && ! grep -q 'mirror.yandex.ru' /etc/pacman.d/mirrorlist; then
-    cat >> /etc/pacman.d/mirrorlist <<'MIRR'
-Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
-Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
-Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
-MIRR
-  fi
 }
 force_mirrorlist() {
   cat > /etc/pacman.d/mirrorlist <<'MIRR'
 Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
-Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
 Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+Server = https://ord.mirror.rackspace.com/archlinux/$repo/os/$arch
 MIRR
 }
 sync_with_retry() {
@@ -295,8 +452,9 @@ sync_with_retry() {
 }
 
 # ---------- Зеркала ----------
-timeout 25 reflector --country Russia --latest 15 --protocol https --sort rate \
-  --save /etc/pacman.d/mirrorlist 2>/dev/null || true
+# Используем список, подобранный и проверенный по скорости в Live CD.
+# Повторный запуск reflector здесь не нужен: он мог бы заменить локально
+# измеренный порядок зеркал на общий рейтинг Mirror Status.
 fix_mirrors
 sync_with_retry
 
@@ -329,6 +487,12 @@ pacman_install_group \
   vulkan-radeon lib32-vulkan-radeon \
   vulkan-intel lib32-vulkan-intel vulkan-tools
 
+# Если NVIDIA DKMS установлен, включаем раннюю загрузку модулей для KMS/Wayland.
+if pacman -Q nvidia-open-dkms &>/dev/null; then
+  sed -i 's/^MODULES=.*/MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)/' /etc/mkinitcpio.conf
+  mkinitcpio -P || warn "Не удалось пересобрать initramfs с модулями NVIDIA; проверьте DKMS и заголовки ядра."
+fi
+
 # ---------- KDE Plasma ----------
 pacman_install_group \
   plasma-meta sddm kde-applications \
@@ -351,7 +515,8 @@ pacman_install_group \
 pacman_install_group \
   discord telegram-desktop obs-studio vlc \
   xdotool unrar sshfs gvfs-mtp python-websockets \
-  libxcrypt-compat libc++ libc++abi
+  libxcrypt-compat libc++ libc++abi \
+  zsh zsh-completions zsh-autosuggestions zsh-syntax-highlighting
 
 # ---------- CUDA env ----------
 cat > /etc/profile.d/cuda.sh <<'CUDA'
@@ -372,16 +537,21 @@ EndSection
 XKB
 
 # ---------- KDE: раскладка/русский ----------
-runuser -u "${USERNAME}" -- env HOME="/home/${USERNAME}" bash -c '
+if ! runuser -u "${USERNAME}" -- env HOME="/home/${USERNAME}" bash -c '
   kwriteconfig6 --file kxkbrc --group Layout --key LayoutList "us,ru"
   kwriteconfig6 --file kxkbrc --group Layout --key Use true
   kwriteconfig6 --file kxkbrc --group Layout --key VariantList ","
   kwriteconfig6 --file kxkbrc --group Layout --key Options "grp:alt_shift_toggle"
   kwriteconfig6 --file plasma-localerc --group Translations --key LANGUAGE "ru:en_US"
   kwriteconfig6 --file plasma-localerc --group Formats --key LANG "ru_RU.UTF-8"
-'
+'; then
+  warn "Не удалось применить пользовательские настройки KDE; их можно настроить после входа."
+fi
 
 # ---------- NVIDIA + Wayland ----------
+# В установленной системе оставляем только параметр NVIDIA DRM.
+# Глобальное отключение USB autosuspend не закрепляем навсегда: оно повышает
+# энергопотребление и не исправляет физические ошибки USB/xHCI.
 sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="loglevel=3 quiet nvidia-drm.modeset=1"/' /etc/default/grub
 
 # ---------- GRUB ----------
@@ -391,9 +561,9 @@ grub-mkconfig -o /boot/grub/grub.cfg
 
 # ---------- UEFI-запись Arch Linux первой ----------
 efibootmgr --create --disk "${DISK}" --part 1 --label "Arch Linux" --loader '\EFI\ARCH\grubx64.efi' || true
-NEW_NUM=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* Arch Linux.*/\1/p' | head -1)
+NEW_NUM=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\? Arch Linux.*/\1/p' | head -1)
 if [[ -n "${NEW_NUM}" ]]; then
-  REST=$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -v "^${NEW_NUM}$" | paste -sd, -)
+  REST=$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | awk -v n="${NEW_NUM}" '$0 != n' | paste -sd, -)
   efibootmgr -o "${NEW_NUM}${REST:+,$REST}" >/dev/null || true
 fi
 
@@ -404,21 +574,6 @@ fi
 
 # ---------- uinput ----------
 echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' > /etc/udev/rules.d/99-uinput.rules
-
-# ---------- OpenXR (WiVRn) ----------
-mkdir -p "/home/${USERNAME}/.config/openxr/1"
-cat > "/home/${USERNAME}/.config/openxr/1/active_runtime.json" <<'OXR'
-{
-    "file_format_version": "1.0.0",
-    "runtime": {
-        "name": "WiVRn",
-        "library_path": "/usr/lib/wivrn/libopenxr_wivrn.so"
-    }
-}
-OXR
-chown -R "${USERNAME}:${USERNAME}" "/home/${USERNAME}/.config/openxr"
-mkdir -p /etc/environment.d
-echo 'PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1' > /etc/environment.d/90-wivrn-openxr.conf
 
 # ---------- plasmashell: Vulkan ----------
 mkdir -p "/home/${USERNAME}/.config/systemd/user/plasma-plasmashell.service.d"
@@ -442,37 +597,66 @@ if ! command -v yay &>/dev/null; then
   ' </dev/null || warn "yay-bin не установлен"
 fi
 
+# ---------- Zsh + Oh My Zsh ----------
+if command -v zsh &>/dev/null; then
+  if [[ ! -d "/home/${USERNAME}/.oh-my-zsh" ]]; then
+    OMZ_INSTALLER=$(mktemp /tmp/aurora-ohmyzsh.XXXXXX)
+    if curl -4fsSL --connect-timeout 10 --max-time 120 \
+      https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh \
+      -o "$OMZ_INSTALLER"; then
+      runuser -u "${USERNAME}" -- env HOME="/home/${USERNAME}" \
+        RUNZSH=no CHSH=no KEEP_ZSHRC=yes bash "$OMZ_INSTALLER" \
+        || warn "Oh My Zsh не удалось установить автоматически."
+    else
+      warn "Не удалось скачать установщик Oh My Zsh."
+    fi
+    rm -f "$OMZ_INSTALLER"
+  fi
+  if [[ -d "/home/${USERNAME}/.oh-my-zsh" ]]; then
+    cat > "/home/${USERNAME}/.zshrc" <<'ZSHRC'
+export ZSH="$HOME/.oh-my-zsh"
+ZSH_THEME="robbyrussell"
+plugins=(git sudo)
+source "$ZSH/oh-my-zsh.sh"
+source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh 2>/dev/null || true
+source /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh 2>/dev/null || true
+ZSHRC
+    chown "${USERNAME}:${USERNAME}" "/home/${USERNAME}/.zshrc"
+  fi
+  chsh -s /bin/zsh "${USERNAME}" || warn "Не удалось назначить zsh оболочкой пользователя."
+fi
+
 # ---------- AUR ----------
+AUR_PACKAGES=(
+  portproton
+  monado-git
+  envision-xr-git
+  wivrn-dashboard
+  wivrn-server
+  waywallen
+  waywallen-display
+  xr-hardware
+  openhmd
+  libuvc
+  cnmatrix
+  lito
+  opencomposite-git
+  openxr-loader-git
+  xrizer-common-git
+  xrizer-git
+  game-devices-udev
+  xpadneo-dkms
+  protonup-qt
+  onlyoffice-bin
+  yandex-music
+  yandex-browser
+  amneziavpn-bin
+  python-gevent-eventemitter
+  ttf-ms-fonts
+  davinci-resolve
+  powershell-bin
+)
 if command -v yay &>/dev/null; then
-  AUR_PACKAGES=(
-    portproton
-    monado-git
-    envision-xr-git
-    wivrn-dashboard
-    wivrn-server
-    waywallen
-    waywallen-display
-    xr-hardware
-    openhmd
-    libuvc
-    cnmatrix
-    lito
-    opencomposite-git
-    openxr-loader-git
-    xrizer-common-git
-    xrizer-git
-    game-devices-udev
-    xpadneo-dkms
-    protonup-qt
-    onlyoffice-bin
-    yandex-music
-    yandex-browser
-    amneziavpn-bin
-    python-gevent-eventemitter
-    ttf-ms-fonts
-    davinci-resolve
-    powershell-bin
-  )
   for pkg in "${AUR_PACKAGES[@]}"; do
     info "AUR: $pkg"
     if ! runuser -u "${USERNAME}" -- env HOME="/home/${USERNAME}" yay -S --noconfirm --needed "$pkg" </dev/null; then
@@ -480,10 +664,49 @@ if command -v yay &>/dev/null; then
       add_aur_failed "$pkg"
     fi
   done
-  if [[ ${#AUR_FAILED[@]} -gt 0 ]]; then
-    warn "Не установлены AUR-пакеты: ${AUR_FAILED[*]}"
-    warn "Запустите позже: sudo /home/${USERNAME}/reinstall.sh"
+else
+  warn "yay недоступен: записываю все AUR-пакеты в reinstall.sh для повторной попытки."
+  for pkg in "${AUR_PACKAGES[@]}"; do
+    add_aur_failed "$pkg"
+  done
+fi
+if [[ ${#AUR_FAILED[@]} -gt 0 ]]; then
+  warn "Не установлены AUR-пакеты: ${AUR_FAILED[*]}"
+  warn "Запустите позже: sudo /home/${USERNAME}/reinstall.sh"
+fi
+
+# ---------- OpenXR (WiVRn) ----------
+# Создаём пользовательский runtime только после установки wivrn-server,
+# чтобы не оставить ссылку на ещё не установленную библиотеку.
+if [[ -f /usr/lib/wivrn/libopenxr_wivrn.so ]]; then
+  mkdir -p "/home/${USERNAME}/.config/openxr/1"
+  if [[ -f /usr/lib/wivrn/libmonado_wivrn.so ]]; then
+    cat > "/home/${USERNAME}/.config/openxr/1/active_runtime.json" <<'OXR'
+{
+    "file_format_version": "1.0.0",
+    "runtime": {
+        "name": "WiVRn",
+        "library_path": "/usr/lib/wivrn/libopenxr_wivrn.so",
+        "MND_libmonado_path": "/usr/lib/wivrn/libmonado_wivrn.so"
+    }
+}
+OXR
+  else
+    cat > "/home/${USERNAME}/.config/openxr/1/active_runtime.json" <<'OXR'
+{
+    "file_format_version": "1.0.0",
+    "runtime": {
+        "name": "WiVRn",
+        "library_path": "/usr/lib/wivrn/libopenxr_wivrn.so"
+    }
+}
+OXR
   fi
+  chown -R "${USERNAME}:${USERNAME}" "/home/${USERNAME}/.config/openxr"
+  mkdir -p /etc/environment.d
+  echo 'PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1' > /etc/environment.d/90-wivrn-openxr.conf
+else
+  warn "WiVRn runtime не найден; OpenXR будет настроен после успешной установки wivrn-server."
 fi
 
 rm -f /etc/sudoers.d/99-install-temp
@@ -498,6 +721,7 @@ chmod +x /usr/local/sbin/grub-auto-recovery.sh 2>/dev/null || true
 {
   echo '#!/usr/bin/env bash'
   echo 'set -euo pipefail'
+  echo 'trap "rm -f /etc/sudoers.d/99-install-temp" EXIT'
   echo 'info() { echo "[INFO] $*"; }'
   echo 'warn() { echo "[WARN] $*" >&2; }'
   printf 'USER_NAME=%q\n' "${USERNAME}"
@@ -511,6 +735,9 @@ pacman -Syu --noconfirm || warn "Syu завершился с предупреж�
 if mountpoint -q /.snapshots 2>/dev/null; then umount /.snapshots || true; fi
 if [ -e /.snapshots ]; then
   if btrfs subvolume show /.snapshots &>/dev/null; then
+    if [ -e /.snapshots_old ]; then
+      mv /.snapshots_old "/.snapshots_old.$(date +%Y%m%d%H%M%S)"
+    fi
     mv /.snapshots /.snapshots_old
   else
     rm -rf /.snapshots
@@ -524,15 +751,14 @@ if ! snapper list-configs 2>/dev/null | grep -q '^home[[:space:]]'; then
 fi
 
 # 3) fstab для @/.snapshots
-ROOT_SRC=$(findmnt -no SOURCE /)
 ROOT_UUID=$(findmnt -no UUID /)
-if ! grep -q ' /.snapshots ' /etc/fstab; then
+if [[ -n "${ROOT_UUID}" ]] && ! grep -q ' /.snapshots ' /etc/fstab; then
   echo "UUID=${ROOT_UUID} /.snapshots btrfs rw,noatime,compress=zstd:3,ssd,discard=async,space_cache=v2,subvol=/@/.snapshots 0 0" >> /etc/fstab
   systemctl daemon-reload
 fi
 mkdir -p /.snapshots
 mount -a 2>/dev/null || true
-mountpoint -q /.snapshots || mount -o subvol=/@/.snapshots "${ROOT_SRC}" /.snapshots || true
+mountpoint -q /.snapshots || mount -o subvol=/@/.snapshots "UUID=${ROOT_UUID}" /.snapshots || true
 chmod 750 /.snapshots || true
 
 systemctl enable --now snapper-timeline.timer || true
@@ -631,7 +857,8 @@ if arch-chroot /mnt /continue1.sh; then
   echo "     настроит Snapper, DNS, Boot-Saviour и удалится."
   echo "  4. Если что-то не установилось — запустите:"
   echo "     sudo /home/$USERNAME/reinstall.sh"
-  echo "  5. PowerShell 7 установлен: 'pwsh --version'."
+  echo "  5. Zsh + Oh My Zsh настроены (если загрузка прошла успешно)."
+  echo "  6. PowerShell 7 установлен: 'pwsh --version'."
   echo "     Для PCVR Mods Installer Hub (Linux Edition):"
   echo "       - скачайте PCVR-Mods-Hub.zip с GitHub"
   echo "       - распакуйте и запустите ./Core/Utils/pcvr-hub"
