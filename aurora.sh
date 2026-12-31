@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Aurora v9.0.1 — Portable Arch Gaming System
+# Aurora v9.0.3 — Portable Arch Gaming System
 # Target: external USB SSD, UEFI/GPT, Btrfs, optional LUKS2, KDE Plasma,
 #         CachyOS generic kernel + Arch fallback kernel, Snapper, GRUB fallback,
 #         NVIDIA/AMD/Intel userspace, Steam, WiVRn, CUDA, Zsh + Oh My Zsh.
@@ -8,14 +8,12 @@
 # =============================================================================
 set -Eeuo pipefail
 
-# Russian keyboard layout and Cyrillic console font in the Arch Live TTY.
-# Run before the logging/PTTY wrapper and before any interactive prompts.
 loadkeys ru 2>/dev/null || true
 setfont cyr-sun16 2>/dev/null || true
 
 umask 022
 
-VERSION="9.0.1"
+VERSION="9.0.3"
 MAPPER_NAME="aurora_crypt"
 MOUNT_ROOT="/mnt"
 TOP_MOUNT="/run/aurora-btrfs-top"
@@ -31,7 +29,6 @@ ok()   { printf '%s[ OK ]%s %s\n' "$GREEN" "$RESET" "$*"; }
 warn() { printf '%s[WARN]%s %s\n' "$YELLOW" "$RESET" "$*" >&2; }
 die()  { printf '%s[FAIL]%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
 
-# Keep pacman/makepkg attached to a PTY so progress indicators remain visible.
 SELF="$(readlink -f -- "$0")"
 if [[ "${AURORA_TTY_WRAPPED:-0}" != "1" ]] && [[ -t 1 ]] && command -v script >/dev/null 2>&1; then
     LOG_FILE="/tmp/aurora-v${VERSION}-$(date +%Y%m%d-%H%M%S).log"
@@ -44,6 +41,7 @@ cleanup() {
     local rc=$?
     if (( SUCCESS == 0 )); then
         warn "Установка прервана (код $rc). Выполняю размонтирование."
+        sync 2>/dev/null || true
         if mountpoint -q "$MOUNT_ROOT"; then umount -R "$MOUNT_ROOT" 2>/dev/null || true; fi
         if mountpoint -q "$TOP_MOUNT"; then umount "$TOP_MOUNT" 2>/dev/null || true; fi
         if (( CRYPT_OPEN == 1 )); then cryptsetup close "$MAPPER_NAME" 2>/dev/null || true; fi
@@ -78,62 +76,38 @@ set_pacman_option() {
     fi
 }
 
+set_pacman_flag() {
+    local file="$1" flag="$2"
+    if grep -qE "^[[:space:]]*#?[[:space:]]*${flag}([[:space:]]|$)" "$file"; then
+        sed -i -E "s/^[[:space:]]*#[[:space:]]*(${flag})([[:space:]]*).*$/\1/" "$file"
+    else
+        sed -i "/^\[options\]/a ${flag}" "$file"
+    fi
+}
+
 record_failure() {
     local file="$1" package="$2"
     mkdir -p "$(dirname "$file")"
     grep -qxF "$package" "$file" 2>/dev/null || printf '%s\n' "$package" >> "$file"
 }
 
-install_pacman_group() {
-    local label="$1"; shift
-    local package
-    local -a available=()
-    info "Pacman: $label"
-    for package in "$@"; do
-        if pacman -Si "$package" >/dev/null 2>&1; then
-            available+=("$package")
-        else
-            warn "Пакет '$package' не найден в подключённых репозиториях. Записываю для проверки."
-            record_failure /var/log/aurora/pacman-failed.txt "$package"
-        fi
-    done
-    ((${#available[@]})) || return 0
-    if pacman -S --needed --noconfirm "${available[@]}"; then
-        ok "$label установлена."
-        return 0
-    fi
-    warn "Групповая установка '$label' не прошла; пробую пакеты по одному."
-    for package in "${available[@]}"; do
-        if pacman -S --needed --noconfirm "$package"; then
-            ok "$package"
-        else
-            warn "Не удалось установить $package."
-            record_failure /var/log/aurora/pacman-failed.txt "$package"
-        fi
-    done
-    return 0
-}
-
 # -----------------------------------------------------------------------------
 # Pre-flight
 # -----------------------------------------------------------------------------
-[[ "$EUID" -eq 0 ]] || die "Запустите установщик от root: sudo bash aurora-v9.0.sh"
+[[ "$EUID" -eq 0 ]] || die "Запустите установщик от root: sudo bash aurora-v9.0.3.sh"
 [[ -t 0 && -t 1 ]] || die "Установщик интерактивный: запустите его из терминала Arch Linux Live USB."
-# Keep LUKS passphrase input consistent between the Live ISO and first boot.
 command -v loadkeys >/dev/null 2>&1 && loadkeys us || true
 [[ -d /sys/firmware/efi ]] || die "Live USB загружен не в UEFI. Перезагрузитесь в UEFI-режиме и отключите CSM."
 [[ ! -e "$MOUNT_ROOT" || ! -L "$MOUNT_ROOT" ]] || die "$MOUNT_ROOT неожиданно является ссылкой."
 mountpoint -q "$MOUNT_ROOT" && die "$MOUNT_ROOT уже смонтирован. Размонтируйте его перед запуском."
-require_cmds script lsblk parted partprobe udevadm wipefs mkfs.fat mkfs.btrfs btrfs pacstrap genfstab arch-chroot cryptsetup blkid blockdev curl
+require_cmds script lsblk parted partprobe udevadm wipefs mkfs.fat mkfs.btrfs btrfs pacstrap genfstab arch-chroot cryptsetup blkid blockdev curl efibootmgr
 
 info "Aurora v$VERSION — установщик переносной системы на внешний SSD."
 info "Лог установки: $LOG_FILE"
 info "Проверьте, что Live USB подключён отдельно от целевого SSD."
 
 if command -v timedatectl >/dev/null 2>&1; then timedatectl set-ntp true || true; fi
-# Russia-first Arch mirror configuration. Reflector ranks current Russian HTTPS
-# mirrors first; known Russian mirrors and global HTTPS mirrors are retained as
-# fallbacks so one unavailable regional mirror cannot block installation.
+
 configure_arch_mirrors() {
     local generated="/tmp/aurora-arch-mirrorlist.$$"
     local global_generated="/tmp/aurora-arch-global.$$"
@@ -181,8 +155,6 @@ GLOBAL_ARCH_MIRRORS
 }
 configure_arch_mirrors
 
-# Verify Arch mirrors before asking for the destructive disk confirmation.
-# If Russia-first endpoints fail, retry using a freshly ranked global HTTPS list.
 info "Проверяю доступность зеркал Arch до разметки SSD..."
 if ! pacman -Syy --noconfirm; then
     warn "Российский список не прошёл синхронизацию. Переключаюсь на международные HTTPS-зеркала."
@@ -205,14 +177,6 @@ GLOBAL_RETRY_MIRRORS
     pacman -Syy --noconfirm || die "Не удалось синхронизировать Arch-репозитории ни через российские, ни через международные зеркала. SSD ещё не размечался. Проверьте сеть и повторите запуск."
 fi
 
-set_pacman_flag() {
-    local file="$1" flag="$2"
-    if grep -qE "^[[:space:]]*#?[[:space:]]*${flag}([[:space:]]|$)" "$file"; then
-        sed -i -E "s/^[[:space:]]*#[[:space:]]*(${flag})([[:space:]]*).*$/\1/" "$file"
-    else
-        sed -i "/^\[options\]/a ${flag}" "$file"
-    fi
-}
 set_pacman_flag /etc/pacman.conf Color
 set_pacman_flag /etc/pacman.conf VerbosePkgLists
 set_pacman_option /etc/pacman.conf ParallelDownloads 10
@@ -250,8 +214,8 @@ read -r -p "Для подтверждения введи точно: ERASE $DISK
 read -r -p "Имя пользователя (латиница, например gamer): " USERNAME
 [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Некорректное имя пользователя."
 (( ${#USERNAME} <= 32 )) || die "Имя пользователя длиннее 32 символов."
-read -r -p "Часовой пояс [Europe/Helsinki]: " TIMEZONE
-TIMEZONE="${TIMEZONE:-Europe/Helsinki}"
+read -r -p "Часовой пояс [Asia/Novokuznetsk]: " TIMEZONE
+TIMEZONE="${TIMEZONE:-Asia/Novokuznetsk}"
 [[ -e "/usr/share/zoneinfo/$TIMEZONE" ]] || die "Неизвестный часовой пояс: $TIMEZONE"
 
 read -r -s -p "Пароль пользователя $USERNAME: " USER_PASS; printf '\n'
@@ -293,7 +257,6 @@ read -r -p "Начать разметку и установку? Введи STAR
 info "Очищаю сигнатуры и создаю GPT..."
 wipefs --all --force "$DISK"
 parted --script "$DISK" mklabel gpt
-# 2 GiB ESP mounted at /boot: needed for portable GRUB and encrypted-root boot.
 parted --script "$DISK" mkpart AURORA_EFI fat32 1MiB 2049MiB
 parted --script "$DISK" set 1 esp on
 parted --script "$DISK" mkpart AURORA_ROOT btrfs 2049MiB 100%
@@ -408,13 +371,12 @@ install_group() {
     done
 }
 
-# Multilib for Steam and 32-bit Vulkan/OpenGL libraries.
+# Multilib
 if ! grep -q '^\[multilib\]' /etc/pacman.conf; then
     sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
 fi
 grep -q '^\[multilib\]' /etc/pacman.conf || die "Не удалось включить multilib."
 
-# Keep package downloads parallel, but keep pacman transactions serialized.
 if grep -qE '^[[:space:]]*#?[[:space:]]*ParallelDownloads[[:space:]]*=' /etc/pacman.conf; then
     sed -i -E 's/^[[:space:]]*#?[[:space:]]*ParallelDownloads[[:space:]]*=.*/ParallelDownloads = 10/' /etc/pacman.conf
 else
@@ -439,7 +401,6 @@ LANG=ru_RU.UTF-8
 LC_TIME=ru_RU.UTF-8
 LOCALE
 cat > /etc/vconsole.conf <<'VCONSOLE'
-# US layout is intentional: it matches the Live ISO during LUKS setup.
 KEYMAP=us
 FONT=ter-v16n
 VCONSOLE
@@ -464,9 +425,14 @@ printf '%%wheel ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/10-wheel
 chmod 440 /etc/sudoers.d/10-wheel
 visudo -c >/dev/null
 
-# Universal systemd-based initramfs: no autodetect, so USB/NVMe controllers
-# are not pruned according to the machine used for installation. sd-encrypt
-# is used for LUKS2 and rd.luks.name is passed by GRUB.
+# Temporary NOPASSWD during the chroot install phase.
+cat > /etc/sudoers.d/99-aurora-install <<EOF
+${AURORA_USER} ALL=(ALL) NOPASSWD: ALL
+EOF
+chmod 440 /etc/sudoers.d/99-aurora-install
+visudo -c >/dev/null
+
+# Universal initramfs (no autodetect).
 if [[ "$AURORA_ENCRYPTED" == "1" ]]; then
     sed -i -E 's/^HOOKS=.*/HOOKS=(base systemd microcode modconf keyboard sd-vconsole block sd-encrypt filesystems fsck)/' /etc/mkinitcpio.conf
 else
@@ -475,20 +441,23 @@ fi
 sed -i -E 's/^MODULES=.*/MODULES=(xhci_pci xhci_hcd ehci_pci ehci_hcd usb_storage uas nvme nvme_core)/' /etc/mkinitcpio.conf
 sed -i -E 's/^COMPRESSION=.*/COMPRESSION="zstd"/' /etc/mkinitcpio.conf
 
-# Configure only CachyOS x86_64 (generic) repository. The upstream helper
-# auto-selects CPU-specific tiers and installs the CachyOS pacman fork; both
-# behaviors are deliberately avoided for this portable Arch installation.
+# CachyOS generic repo.
 info "Подключаю только универсальный CachyOS x86_64 repository..."
-if ! pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keyserver.ubuntu.com; then
+CACHY_BOOTSTRAP_OK=0
+if pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keyserver.ubuntu.com 2>/dev/null; then
+    CACHY_BOOTSTRAP_OK=1
+else
     warn "Основной OpenPGP keyserver недоступен; пробую резервный keyserver."
-    pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keys.openpgp.org \
-        || die "Не удалось получить ключ подписи CachyOS."
+    if pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keys.openpgp.org 2>/dev/null; then
+        CACHY_BOOTSTRAP_OK=1
+    else
+        warn "Не удалось получить ключ подписи CachyOS. CachyOS-ядро будет пропущено; останется Arch linux."
+    fi
 fi
-pacman-key --lsign-key F3B607488DB35A47
+if (( CACHY_BOOTSTRAP_OK == 1 )); then
+    pacman-key --lsign-key F3B607488DB35A47 || warn "Не удалось подписать ключ CachyOS."
+fi
 
-# Download CachyOS bootstrap packages from several mirrors instead of relying
-# on mirror.cachyos.org as a single point of failure. Package versions follow
-# the current official CachyOS manual installation instructions.
 CACHY_BOOTSTRAP_DIR="/tmp/aurora-cachyos-bootstrap"
 mkdir -p "$CACHY_BOOTSTRAP_DIR"
 CACHY_BOOTSTRAP_MIRRORS=(
@@ -515,57 +484,63 @@ download_cachy_bootstrap() {
     done
     return 1
 }
-download_cachy_bootstrap cachyos-keyring-20240331-1-any.pkg.tar.zst \
-    || die "Не удалось скачать cachyos-keyring ни с одного зеркала."
-download_cachy_bootstrap cachyos-mirrorlist-27-1-any.pkg.tar.zst \
-    || die "Не удалось скачать cachyos-mirrorlist ни с одного зеркала."
-pacman -U --noconfirm \
-    "$CACHY_BOOTSTRAP_DIR/cachyos-keyring-20240331-1-any.pkg.tar.zst" \
-    "$CACHY_BOOTSTRAP_DIR/cachyos-mirrorlist-27-1-any.pkg.tar.zst"
+CACHY_BOOTSTRAP_OK=1
+if ! download_cachy_bootstrap cachyos-keyring-20240331-1-any.pkg.tar.zst; then
+    warn "Не удалось скачать cachyos-keyring. CachyOS-ядро будет пропущено."
+    CACHY_BOOTSTRAP_OK=0
+fi
+if (( CACHY_BOOTSTRAP_OK == 1 )) && ! download_cachy_bootstrap cachyos-mirrorlist-27-1-any.pkg.tar.zst; then
+    warn "Не удалось скачать cachyos-mirrorlist. CachyOS-ядро будет пропущено."
+    CACHY_BOOTSTRAP_OK=0
+fi
+if (( CACHY_BOOTSTRAP_OK == 1 )); then
+    pacman -U --noconfirm \
+        "$CACHY_BOOTSTRAP_DIR/cachyos-keyring-20240331-1-any.pkg.tar.zst" \
+        "$CACHY_BOOTSTRAP_DIR/cachyos-mirrorlist-27-1-any.pkg.tar.zst" \
+        || { warn "Не удалось установить CachyOS bootstrap; ядро CachyOS будет пропущено."; CACHY_BOOTSTRAP_OK=0; }
+fi
 rm -rf "$CACHY_BOOTSTRAP_DIR"
 
-if grep -qE '^[[:space:]]*#?[[:space:]]*Architecture[[:space:]]*=' /etc/pacman.conf; then
-    sed -i -E 's/^[[:space:]]*#?[[:space:]]*Architecture[[:space:]]*=.*/Architecture = x86_64/' /etc/pacman.conf
-else
-    sed -i '/^\[options\]/a Architecture = x86_64' /etc/pacman.conf
-fi
-if ! grep -q '^\[cachyos\]' /etc/pacman.conf; then
-    cat >> /etc/pacman.conf <<'CACHY_REPO'
+if (( CACHY_BOOTSTRAP_OK == 1 )); then
+    if grep -qE '^[[:space:]]*#?[[:space:]]*Architecture[[:space:]]*=' /etc/pacman.conf; then
+        sed -i -E 's/^[[:space:]]*#?[[:space:]]*Architecture[[:space:]]*=.*/Architecture = x86_64/' /etc/pacman.conf
+    else
+        sed -i '/^\[options\]/a Architecture = x86_64' /etc/pacman.conf
+    fi
+    if ! grep -q '^\[cachyos\]' /etc/pacman.conf; then
+        cat >> /etc/pacman.conf <<'CACHY_REPO'
 
-# Aurora: generic x86_64 kernel repository only; no v3/v4/znver repositories.
 [cachyos]
 Include = /etc/pacman.d/cachyos-mirrorlist
 CACHY_REPO
-fi
-
-# Russia-first CachyOS mirrors. wan.metrosg.ru is currently reported healthy;
-# healthy international mirrors follow, then partially synced Russian mirrors.
-cat > /etc/pacman.d/cachyos-mirrorlist <<'CACHY_MIRRORS'
-# Aurora Russia-first CachyOS mirror order.
+    fi
+    cat > /etc/pacman.d/cachyos-mirrorlist <<'CACHY_MIRRORS'
 Server = https://wan.metrosg.ru/cachyos/repo/$arch/$repo
-# International mirrors currently reported healthy by CachyOS mirror dashboard.
 Server = https://us.cachyos.org/repo/$arch/$repo
 Server = https://mirror.krfoss.org/cachyos/repo/$arch/$repo
 Server = https://mirror.limda.net/cachy/repo/$arch/$repo
 Server = https://mirror.pileus.kr/cachyos/repo/$arch/$repo
 Server = https://mirror.rosely.me/cachyos/repo/$arch/$repo
 Server = https://mirrors.logal.dev/cachyos/repo/$arch/$repo
-# Russian mirrors reported partially synced; keep only as last-resort fallback.
 Server = https://archlinux.gay/cachy/repo/$arch/$repo
 Server = https://mirror.cachy-arch.ru/cachyos/repo/$arch/$repo
 CACHY_MIRRORS
+fi
 
 pacman -Syy --noconfirm
-pacman -Syu --noconfirm
+pacman -Syu --noconfirm || warn "Syu завершился с предупреждениями (это норма, если версии новее)"
 
-if ! pacman -Si cachyos/linux-cachyos >/dev/null 2>&1; then
-    die "linux-cachyos не найден в базовом CachyOS x86_64 repo. Установка остановлена; Arch linux остаётся резервным ядром."
+if (( CACHY_BOOTSTRAP_OK == 1 )) && pacman -Si cachyos/linux-cachyos >/dev/null 2>&1; then
+    install_group "CachyOS generic kernel" cachyos/linux-cachyos cachyos/linux-cachyos-headers
+    if pacman -Q linux-cachyos >/dev/null 2>&1; then
+        ok "linux-cachyos установлен."
+    else
+        warn "linux-cachyos не установился; Arch linux остаётся резервным ядром."
+    fi
+else
+    warn "CachyOS-ядро недоступно; используется Arch linux (fallback)."
 fi
-install_group "CachyOS generic kernel" cachyos/linux-cachyos cachyos/linux-cachyos-headers
-pacman -Q linux-cachyos >/dev/null 2>&1 || die "Критично: linux-cachyos не установлен."
 
-# GPU userspace for all three vendors. NVIDIA open kernel modules support
-# Turing and newer; this includes the user's RTX 4060 (Ada).
 install_group "GPU — NVIDIA + AMD + Intel" \
     dkms nvidia-open-dkms nvidia-utils lib32-nvidia-utils nvidia-settings nvidia-prime \
     opencl-nvidia cuda \
@@ -573,7 +548,6 @@ install_group "GPU — NVIDIA + AMD + Intel" \
     vulkan-radeon lib32-vulkan-radeon vulkan-intel lib32-vulkan-intel \
     libva-mesa-driver intel-media-driver
 
-# KDE Plasma Wayland, audio, Bluetooth, networking and Zsh ecosystem.
 install_group "KDE Plasma + system" \
     plasma-meta sddm konsole dolphin ark kate systemsettings plasma-nm bluedevil \
     networkmanager bluez bluez-utils avahi \
@@ -582,10 +556,12 @@ install_group "KDE Plasma + system" \
     noto-fonts noto-fonts-cjk noto-fonts-emoji ttf-liberation ttf-dejavu \
     zsh zsh-completions zsh-autosuggestions zsh-syntax-highlighting \
     snapper snap-pac grub-btrfs inotify-tools btrfs-assistant \
-    fzf fastfetch htop unzip p7zip unrar gvfs gvfs-mtp udisks2 sshfs zram-generator
+    fzf fastfetch htop unzip p7zip unrar gvfs gvfs-mtp udisks2 sshfs zram-generator \
+    xdotool python-websockets libc++ libc++abi
 
-# Portable swap without a Btrfs swapfile: compressed RAM swap, sized to
-# half of installed RAM but capped at 8 GiB. This is not hibernation storage.
+install_group "Дополнительные приложения (pacman)" \
+    discord telegram-desktop firefox flatpak wireguard-tools
+
 mkdir -p /etc/systemd
 cat > /etc/systemd/zram-generator.conf <<'ZRAM_CONF'
 [zram0]
@@ -593,7 +569,6 @@ zram-size = min(ram / 2, 8192)
 compression-algorithm = zstd
 ZRAM_CONF
 
-# Install Oh My Zsh as the target user; no root-owned shell configuration.
 USER_HOME="/home/$AURORA_USER"
 if [[ ! -d "$USER_HOME/.oh-my-zsh" ]]; then
     if ! runuser -u "$AURORA_USER" -- git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "$USER_HOME/.oh-my-zsh"; then
@@ -611,7 +586,6 @@ ZSHRC
 chown "$AURORA_USER:$AURORA_USER" "$USER_HOME/.zshrc"
 if [[ -d "$USER_HOME/.oh-my-zsh" ]]; then chown -R "$AURORA_USER:$AURORA_USER" "$USER_HOME/.oh-my-zsh"; fi
 
-# KDE default keyboard layouts for the first login.
 if command -v kwriteconfig6 >/dev/null 2>&1; then
     runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" kwriteconfig6 --file kxkbrc --group Layout --key LayoutList 'us,ru' || true
     runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" kwriteconfig6 --file kxkbrc --group Layout --key Use true || true
@@ -619,7 +593,6 @@ if command -v kwriteconfig6 >/dev/null 2>&1; then
     runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" kwriteconfig6 --file plasma-localerc --group Translations --key LANGUAGE 'ru:en_US' || true
 fi
 
-# Gaming profile.
 if [[ "$AURORA_PROFILE_GAMING" == "1" ]]; then
     install_group "Gaming" \
         steam gamemode lib32-gamemode mangohud lib32-mangohud gamescope \
@@ -627,15 +600,11 @@ if [[ "$AURORA_PROFILE_GAMING" == "1" ]]; then
         vulkan-tools
 fi
 
-# VR host stack for WiVRn. The dashboard should register/select its runtime
-# through its own setup wizard; do not hard-code an active_runtime.json path.
 if [[ "$AURORA_PROFILE_VR" == "1" ]]; then
     install_group "VR base dependencies" \
-        libusb libxkbcommon pipewire wireplumber vulkan-icd-loader openxr
+        libusb libxkbcommon pipewire wireplumber vulkan-icd-loader openxr-loader
 fi
 
-# Creator profile. DaVinci Resolve is proprietary; the AUR recipe needs the
-# vendor archive obtained by the user from Blackmagic Design.
 if [[ "$AURORA_PROFILE_CREATOR" == "1" ]]; then
     install_group "Creator" obs-studio vlc kdenlive audacity ffmpeg fuse2 libxcrypt-compat
 fi
@@ -644,8 +613,6 @@ if [[ "$AURORA_PROFILE_EXTRAS" == "1" ]]; then
     install_group "Дополнительные приложения" discord telegram-desktop firefox flatpak
 fi
 
-# Pacman transactions are serialized by design. Ten is the parallel download
-# count; MAKEFLAGS provides up to ten compile jobs to each AUR build.
 export MAKEFLAGS="-j10"
 export CMAKE_BUILD_PARALLEL_LEVEL=10
 export CARGO_BUILD_JOBS=10
@@ -658,7 +625,7 @@ if (( needs_aur == 1 )); then
     rm -rf "$tmp_yay"
     if git clone https://aur.archlinux.org/yay-bin.git "$tmp_yay"; then
         chown -R "$AURORA_USER:$AURORA_USER" "$tmp_yay"
-        if ! runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" bash -c 'cd /tmp/aurora-yay-bin && makepkg -si'; then
+        if ! runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" bash -c 'cd /tmp/aurora-yay-bin && makepkg -si --noconfirm'; then
             warn "Не удалось собрать yay-bin. AUR-пакеты будут пропущены; установите yay вручную после первого запуска."
             record_failure "$FAILED_AUR" yay-bin
         fi
@@ -687,14 +654,14 @@ aur_install_group() {
     done
     ((${#available[@]})) || return 0
     printf '\nAUR-профиль %s. Пакеты: %s\n' "$label" "${available[*]}"
-    warn "AUR — сторонние PKGBUILD. Просматривайте изменения/скрипты перед подтверждением сборки."
-    if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" CMAKE_BUILD_PARALLEL_LEVEL=10 CARGO_BUILD_JOBS=10 yay -S --needed --editmenu "${available[@]}"; then
+    warn "AUR — сторонние PKGBUILD. Устанавливаю с --noconfirm (без интерактивного ревью)."
+    if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" CMAKE_BUILD_PARALLEL_LEVEL=10 CARGO_BUILD_JOBS=10 yay -S --needed --noconfirm "${available[@]}"; then
         ok "AUR: $label"
         return 0
     fi
     warn "Групповая сборка AUR '$label' не прошла; пробую по одному."
     for pkg in "${available[@]}"; do
-        if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" CMAKE_BUILD_PARALLEL_LEVEL=10 CARGO_BUILD_JOBS=10 yay -S --needed --editmenu "$pkg"; then
+        if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" CMAKE_BUILD_PARALLEL_LEVEL=10 CARGO_BUILD_JOBS=10 yay -S --needed --noconfirm "$pkg"; then
             ok "AUR: $pkg"
         else
             warn "Не удалось установить AUR-пакет $pkg."
@@ -704,18 +671,20 @@ aur_install_group() {
 }
 
 if [[ "$AURORA_PROFILE_GAMING" == "1" ]]; then
-    aur_install_group "Gaming" portproton protonup-qt
+    aur_install_group "Gaming" portproton protonup-qt xpadneo-dkms game-devices-udev
 fi
 if [[ "$AURORA_PROFILE_VR" == "1" ]]; then
-    aur_install_group "WiVRn / Pico VR" wivrn-server wivrn-dashboard xrizer-git
+    aur_install_group "WiVRn / Pico VR" \
+        wivrn-server wivrn-dashboard xrizer-git monado-git envision-xr-git \
+        opencomposite-git cnmatrix libuvc openhmd xr-hardware powershell-bin
 fi
 if [[ "$AURORA_PROFILE_EXTRAS" == "1" ]]; then
-    aur_install_group "Waywallen — динамические обои KDE" waywallen plasma-wallpaper-waywallen lito
+    aur_install_group "Waywallen и дополнительные AUR" \
+        waywallen waywallen-display lito ttf-ms-fonts amneziavpn-bin \
+        yandex-music yandex-browser onlyoffice-bin python-gevent-eventemitter
 fi
 
 if [[ "$AURORA_PROFILE_CREATOR" == "1" ]]; then
-    # The current ArchWiki/AUR procedure requires the vendor ZIP beside the
-    # PKGBUILD. Match its exact pkgver rather than guessing a filename.
     DAVINCI_BUILD_DIR="$USER_HOME/.cache/yay/davinci-resolve"
     install -d -m 755 -o "$AURORA_USER" -g "$AURORA_USER" "$USER_HOME/.cache/yay"
     if [[ ! -d "$DAVINCI_BUILD_DIR/.git" ]]; then
@@ -727,8 +696,11 @@ if [[ "$AURORA_PROFILE_CREATOR" == "1" ]]; then
     if [[ -f "$DAVINCI_BUILD_DIR/PKGBUILD" ]]; then
         DAVINCI_PKGVER="$(sed -n -E 's/^pkgver=([^#]+)$/\1/p' "$DAVINCI_BUILD_DIR/PKGBUILD" | head -n1 | tr -d '"' | xargs)"
     fi
-    DAVINCI_ARCHIVE="$USER_HOME/Downloads/DaVinci_Resolve_${DAVINCI_PKGVER}_Linux.zip"
-    cat > "$USER_HOME/install-davinci-resolve.sh" <<'DAVINCI_HELPER'
+    if [[ -z "$DAVINCI_PKGVER" ]]; then
+        warn "Не удалось определить pkgver в PKGBUILD DaVinci Resolve; шаг пропущен."
+    else
+        DAVINCI_ARCHIVE="$USER_HOME/Downloads/DaVinci_Resolve_${DAVINCI_PKGVER}_Linux.zip"
+        cat > "$USER_HOME/install-davinci-resolve.sh" <<'DAVINCI_HELPER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 AUR_DIR="$HOME/.cache/yay/davinci-resolve"
@@ -746,19 +718,18 @@ cp -- "$ARCHIVE" "$AUR_DIR/"
 cd "$AUR_DIR"
 MAKEFLAGS="-j10" CMAKE_BUILD_PARALLEL_LEVEL=10 makepkg -si
 DAVINCI_HELPER
-    chmod 755 "$USER_HOME/install-davinci-resolve.sh"
-    chown "$AURORA_USER:$AURORA_USER" "$USER_HOME/install-davinci-resolve.sh"
-    if [[ -n "$DAVINCI_PKGVER" && -f "$DAVINCI_ARCHIVE" ]]; then
-        cp -- "$DAVINCI_ARCHIVE" "$DAVINCI_BUILD_DIR/"
-        chown "$AURORA_USER:$AURORA_USER" "$DAVINCI_BUILD_DIR/$(basename "$DAVINCI_ARCHIVE")"
-        aur_install_group "DaVinci Resolve" davinci-resolve
-    else
-        info "DaVinci Resolve отложен: после первого входа скачайте официальный ZIP с сайта Blackmagic Design в ~/Downloads и запустите: ~/install-davinci-resolve.sh (ожидаемая версия PKGBUILD: ${DAVINCI_PKGVER:-будет определена скриптом})."
+        chmod 755 "$USER_HOME/install-davinci-resolve.sh"
+        chown "$AURORA_USER:$AURORA_USER" "$USER_HOME/install-davinci-resolve.sh"
+        if [[ -f "$DAVINCI_ARCHIVE" ]]; then
+            cp -- "$DAVINCI_ARCHIVE" "$DAVINCI_BUILD_DIR/"
+            chown "$AURORA_USER:$AURORA_USER" "$DAVINCI_BUILD_DIR/$(basename "$DAVINCI_ARCHIVE")"
+            aur_install_group "DaVinci Resolve" davinci-resolve
+        else
+            info "DaVinci Resolve отложен: после первого входа скачайте официальный ZIP с сайта Blackmagic Design в ~/Downloads и запустите: ~/install-davinci-resolve.sh (ожидаемая версия PKGBUILD: ${DAVINCI_PKGVER})."
+        fi
     fi
 fi
 
-# Snapper: create its config first, then replace the automatically-created
-# nested .snapshots subvolume with the pre-created top-level @snapshots.
 info "Настраиваю Snapper и отдельный Btrfs subvolume @snapshots..."
 snapper -c root create-config / || die "Не удалось создать Snapper root config."
 btrfs subvolume delete /.snapshots
@@ -772,16 +743,11 @@ snapper -c root set-config \
     "TIMELINE_LIMIT_HOURLY=5" "TIMELINE_LIMIT_DAILY=7" \
     "TIMELINE_LIMIT_WEEKLY=4" "TIMELINE_LIMIT_MONTHLY=6" "TIMELINE_LIMIT_YEARLY=0"
 
-# OpenXR: WiVRn dashboard manages active runtime selection. Never write a
-# speculative library_path; the path varies with the package build.
 mkdir -p /etc/environment.d
 cat > /etc/environment.d/90-aurora-openxr.conf <<'OPENXR_ENV'
-# Steam/Pressure Vessel can import runtimes registered by the host system.
 PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1
 OPENXR_ENV
 
-# GRUB kernel parameters. /boot is the unencrypted ESP, so GRUB never has to
-# unlock LUKS; initramfs unlocks the root filesystem once during boot.
 if [[ "$AURORA_ENCRYPTED" == "1" ]]; then
     KERNEL_CMDLINE="rd.luks.name=$AURORA_LUKS_UUID=$AURORA_MAPPER root=/dev/mapper/$AURORA_MAPPER rootfstype=btrfs rootflags=subvol=@ rootwait"
 else
@@ -801,7 +767,6 @@ set_grub_var GRUB_TIMEOUT 5
 set_grub_var GRUB_TIMEOUT_STYLE menu
 set_grub_var GRUB_DISABLE_OS_PROBER true
 
-# A simple retry script for failed official/AUR packages.
 cat > "$USER_HOME/reinstall.sh" <<'RETRY_SCRIPT'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -822,7 +787,7 @@ retry_file() {
         else
             if ! command -v yay >/dev/null 2>&1; then
                 echo "$pkg" >> "${file}.new"
-            elif ! runuser -u "$TARGET_USER" -- env HOME="/home/$TARGET_USER" MAKEFLAGS="-j10" yay -S --needed --editmenu "$pkg"; then
+            elif ! runuser -u "$TARGET_USER" -- env HOME="/home/$TARGET_USER" MAKEFLAGS="-j10" yay -S --needed --noconfirm "$pkg"; then
                 echo "$pkg" >> "${file}.new"
             fi
         fi
@@ -837,28 +802,22 @@ sed -i "s/__AURORA_USER__/$AURORA_USER/g" "$USER_HOME/reinstall.sh"
 chmod 755 "$USER_HOME/reinstall.sh"
 chown "$AURORA_USER:$AURORA_USER" "$USER_HOME/reinstall.sh"
 
-# Final kernel/initramfs build. No autodetect means USB controller/root-storage
-# modules are not pruned based on the install machine's hardware.
-info "Генерирую универсальные initramfs для обоих ядер..."
+info "Генерирую универсальные initramfs..."
 mkinitcpio -P
 
-systemctl enable NetworkManager bluetooth avahi-daemon sddm fstrim.timer
-systemctl enable snapper-timeline.timer snapper-cleanup.timer grub-btrfsd.service
+systemctl enable NetworkManager bluetooth avahi-daemon sddm fstrim.timer || true
+systemctl enable snapper-timeline.timer snapper-cleanup.timer grub-btrfsd.service || true
 
-# Remove temporary installer script from target root.
+rm -f /etc/sudoers.d/99-aurora-install
 rm -f /root/aurora-chroot.sh
 ok "Настройка chroot завершена."
 CHROOT_SCRIPT
 chmod 700 "$MOUNT_ROOT/root/aurora-chroot.sh"
 
-# Create the account and set passwords through chpasswd stdin. Passwords are
-# not embedded in generated scripts or passed as command-line arguments.
 arch-chroot "$MOUNT_ROOT" useradd --create-home --groups wheel --shell /usr/bin/zsh "$USERNAME"
 printf 'root:%s\n' "$ROOT_PASS" | arch-chroot "$MOUNT_ROOT" chpasswd
 printf '%s:%s\n' "$USERNAME" "$USER_PASS" | arch-chroot "$MOUNT_ROOT" chpasswd
 
-# Pass non-secret configuration as arguments/environment; no credentials are
-# persisted in the target-side installer script.
 if (( ENCRYPT_ROOT == 1 )); then
     AURORA_LUKS_UUID="$LUKS_UUID"
 else
@@ -879,7 +838,6 @@ arch-chroot "$MOUNT_ROOT" /usr/bin/env \
     /bin/bash /root/aurora-chroot.sh
 unset USER_PASS ROOT_PASS
 
-# /boot is the ESP; /.snapshots is now a separate Btrfs subvolume.
 info "Создаю /etc/fstab по UUID всех файловых систем и subvolume..."
 genfstab -U "$MOUNT_ROOT" > "$MOUNT_ROOT/etc/fstab"
 
@@ -888,12 +846,52 @@ arch-chroot "$MOUNT_ROOT" grub-install --target=x86_64-efi --efi-directory=/boot
 arch-chroot "$MOUNT_ROOT" grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram --recheck
 arch-chroot "$MOUNT_ROOT" grub-mkconfig -o /boot/grub/grub.cfg
 
+# UEFI NVRAM entry (if the firmware supports it)
+if command -v efibootmgr >/dev/null 2>&1; then
+    efibootmgr --create --disk "$DISK" --part 1 --label "Arch Linux" --loader '\EFI\Aurora\grubx64.efi' || warn "Не удалось создать UEFI-запись Arch Linux."
+    NEW_NUM="$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\* Arch Linux.*/\1/p' | head -1)"
+    if [[ -n "$NEW_NUM" ]]; then
+        REST="$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -v "^${NEW_NUM}$" | paste -sd, -)"
+        efibootmgr -o "${NEW_NUM}${REST:+,$REST}" >/dev/null || warn "Не удалось изменить BootOrder."
+    fi
+fi
+
 [[ -s "$MOUNT_ROOT/boot/grub/grub.cfg" ]] || die "GRUB config не создан."
-[[ -s "$MOUNT_ROOT/boot/vmlinuz-linux-cachyos" ]] || die "CachyOS kernel image не найден в /boot."
-[[ -s "$MOUNT_ROOT/boot/initramfs-linux-cachyos.img" ]] || warn "Не найден стандартный initramfs CachyOS; проверьте mkinitcpio -P после первой загрузки."
+if [[ -s "$MOUNT_ROOT/boot/vmlinuz-linux-cachyos" ]]; then
+    ok "Найдено ядро CachyOS."
+elif [[ -s "$MOUNT_ROOT/boot/vmlinuz-linux" ]]; then
+    warn "CachyOS-ядро отсутствует; используется Arch linux fallback."
+else
+    die "Не найдено ни одного образа ядра в /boot."
+fi
+if [[ ! -s "$MOUNT_ROOT/boot/initramfs-linux-cachyos.img" && ! -s "$MOUNT_ROOT/boot/initramfs-linux.img" ]]; then
+    warn "Не найден initramfs; проверьте mkinitcpio -P после первой загрузки."
+fi
 
 info "Проверяю fstab и ключевые настройки..."
 arch-chroot "$MOUNT_ROOT" findmnt --verify --tab-file /etc/fstab || warn "findmnt обнаружил замечания в fstab; проверьте после загрузки."
+
+# Optional reinstall prompt before exit
+REINSTALL_IN_CHROOT="/home/${USERNAME}/reinstall.sh"
+REINSTALL_HOST="$MOUNT_ROOT${REINSTALL_IN_CHROOT}"
+if [[ -f "$REINSTALL_HOST" ]] && grep -qE 'PACMAN_FAILED=\([^)]|AUR_FAILED=\([^)]' "$REINSTALL_HOST"; then
+    echo
+    echo "=================================================="
+    echo "  Есть неустановленные приложения."
+    echo "  Запустить reinstall.sh? [YES/NO]"
+    echo "=================================================="
+    read -rp "Введите YES для повторной попытки: " REINSTALL_ANSWER
+    if [[ "$REINSTALL_ANSWER" == "YES" ]]; then
+        info "Запуск reinstall.sh внутри chroot..."
+        if arch-chroot "$MOUNT_ROOT" /bin/bash "$REINSTALL_IN_CHROOT"; then
+            info "reinstall.sh завершён."
+        else
+            warn "reinstall.sh завершился с ошибками."
+        fi
+    else
+        info "reinstall.sh не запущен. Позже: sudo ${REINSTALL_IN_CHROOT}"
+    fi
+fi
 
 sync
 umount -R "$MOUNT_ROOT"
@@ -906,7 +904,7 @@ ok "AURORA v$VERSION УСТАНОВЛЕНА."
 printf '  Диск: %s\n' "$DISK"
 printf '  EFI: %s (2 GiB, FAT32, /boot)\n' "$PART_EFI"
 printf '  Root: %s (Btrfs%s)\n' "$PART_ROOT" "$([[ $ENCRYPT_ROOT -eq 1 ]] && echo ', LUKS2' || true)"
-printf '  Kernel: CachyOS generic + Arch fallback\n'
+printf '  Kernel: CachyOS generic (если доступен) + Arch fallback\n'
 printf '  Desktop: KDE Plasma Wayland + SDDM\n'
 printf '  Shell: Zsh + Oh My Zsh\n'
 printf '  Snapshots: Snapper + snap-pac + grub-btrfs\n'
@@ -914,10 +912,10 @@ printf '  GPU: NVIDIA + AMD + Intel userspace; CUDA/OpenCL included\n'
 printf '  AUR build jobs: -j10; pacman downloads: 10\n'
 printf '  Лог: %s\n' "$LOG_FILE"
 printf '\n'
-warn "Важно: EFI-раздел /boot не входит в Btrfs-снимки. Snapper сохраняет root subvolume, но откат обновления ядра требует отдельно учитывать версии файлов в /boot."
-warn "LUKS2 шифрует root и /home, но не EFI /boot. Пароль LUKS потребуется при каждой загрузке."
-warn "После первой загрузки откройте WiVRn Dashboard и выполните мастер настройки Pico 4; активный OpenXR runtime не прописывается вслепую."
+warn "EFI-раздел /boot не входит в Btrfs-снимки; откат обновления ядра требует отдельного учёта версий в /boot."
+warn "LUKS2 шифрует root и /home, но не EFI /boot."
+warn "После первой загрузки откройте WiVRn Dashboard и выполните мастер настройки Pico 4."
 warn "DaVinci Resolve требует официальный архив Blackmagic Design; AUR-пакет не скачивает его за вас."
-warn "Secure Boot отключён не автоматически — оставьте его выключенным для этой установки."
+warn "Secure Boot отключён не автоматически — оставьте его выключенным."
 printf '\nИзвлеките Live USB (не целевой SSD) и перезагрузитесь.\n'
 printf 'При проблемах: sudo /home/%s/reinstall.sh\n' "$USERNAME"
