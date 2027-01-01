@@ -1,0 +1,785 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Aurora OS Installer — универсальная портативная/стационарная установка Arch
+#  UEFI + GPT + Btrfs + LUKS2 (опционально) + GRUB + CachyOS kernel + KDE + VR
+# =============================================================================
+set -Eeuo pipefail
+
+# ---------- Цвета и логирование ----------
+if [[ -t 1 ]]; then
+    C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YLW=$'\033[33m'
+    C_BLU=$'\033[34m'; C_RST=$'\033[0m'; C_BLD=$'\033[1m'
+else
+    C_RED=""; C_GRN=""; C_YLW=""; C_BLU=""; C_RST=""; C_BLD=""
+fi
+
+info()  { echo "${C_BLU}[INFO]${C_RST} $*"; }
+warn()  { echo "${C_YLW}[WARN]${C_RST} $*" >&2; }
+die()   { echo "${C_RED}[ERR ]${C_RST} $*" >&2; exit 1; }
+step()  { echo; echo "${C_BLD}${C_GRN}==> $*${C_RST}"; }
+
+# ---------- Глобальные переменные ----------
+DISK=""
+PART_EFI=""
+PART_ROOT=""
+MAPPER_NAME="aurora_crypt"
+LUKS_UUID=""
+CRYPT_OPEN=0
+SUCCESS=0
+ENCRYPT_ROOT=0
+TOP_MOUNT="/mnt/aurora-top"
+MOUNT_ROOT="/mnt/aurora"
+
+USERNAME=""
+USER_PASS=""
+ROOT_PASS=""
+PROFILE_EXTRAS=0
+
+# ---------- Cleanup ----------
+cleanup() {
+    local rc=$?
+    if (( SUCCESS == 0 )); then
+        warn "Установка прервана (rc=$rc). Размонтирую..."
+        set +e
+        if mountpoint -q "$MOUNT_ROOT"; then
+            umount -R "$MOUNT_ROOT" 2>/dev/null
+        fi
+        if mountpoint -q "$TOP_MOUNT"; then
+            umount "$TOP_MOUNT" 2>/dev/null
+        fi
+        if (( CRYPT_OPEN == 1 )); then
+            cryptsetup close "$MAPPER_NAME" 2>/dev/null
+        fi
+    fi
+    exit $rc
+}
+trap cleanup EXIT
+
+# ---------- Утилиты ----------
+ask_yes_no() {
+    local prompt="$1" answer
+    while true; do
+        read -r -p "$prompt [y/N]: " answer
+        if [[ "$answer" =~ ^([Yy]|[Yy][Ee][Ss]|[Дд][Аа]?)$ ]]; then
+            return 0
+        elif [[ -z "$answer" || "$answer" =~ ^([Nn]|[Nn][Oo]|[Нн][Ее][Тт]?)$ ]]; then
+            return 1
+        fi
+        warn "Введите y/yes/да или n/no/нет."
+    done
+}
+
+set_pacman_flag() {
+    local file="$1" flag="$2"
+    if grep -qE "^[[:space:]]*#?[[:space:]]*${flag}[[:space:]]*$" "$file"; then
+        sed -i -E "s|^[[:space:]]*#?[[:space:]]*${flag}[[:space:]]*$|${flag}|" "$file"
+    else
+        sed -i -E "/^\[options\]/a ${flag}" "$file"
+    fi
+}
+
+set_pacman_option() {
+    local file="$1" key="$2" value="$3"
+    if grep -qE "^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*=" "$file"; then
+        sed -i -E "s|^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*=.*|${key} = ${value}|" "$file"
+    else
+        sed -i -E "/^\[options\]/a ${key} = ${value}" "$file"
+    fi
+}
+
+configure_arch_mirrors() {
+    if command -v reflector >/dev/null 2>&1; then
+        info "Настройка зеркал Arch через reflector..."
+        reflector --country Russia --country Germany --country Netherlands \
+            --latest 20 --protocol https --sort rate \
+            --save /etc/pacman.d/mirrorlist || warn "reflector завершился с ошибкой"
+    else
+        info "reflector не установлен — используются зеркала по умолчанию."
+    fi
+}
+
+# =============================================================================
+#  ЭТАП 1: Проверки окружения
+# =============================================================================
+step "Проверка окружения"
+
+[[ $EUID -eq 0 ]] || die "Запусти скрипт от root: sudo bash $0"
+[[ -d /sys/firmware/efi ]] || die "Система загружена не в UEFI-режиме."
+command -v pacstrap >/dev/null || die "Нет pacstrap — запусти из Arch ISO."
+command -v parted >/dev/null || die "Нет parted."
+command -v mkfs.btrfs >/dev/null || die "Нет mkfs.btrfs."
+command -v cryptsetup >/dev/null || die "Нет cryptsetup."
+
+# ---------- Выбор диска ----------
+step "Выбор целевого диска"
+lsblk -d -o NAME,SIZE,TYPE,MODEL,TRAN | grep -E 'disk' || true
+echo
+read -r -p "Целевой диск (например /dev/sda или /dev/nvme0n1): " DISK_INPUT
+[[ -n "$DISK_INPUT" ]] || die "Диск не указан."
+DISK="$(readlink -f -- "$DISK_INPUT")"
+[[ -b "$DISK" ]] || die "Устройство $DISK не найдено."
+[[ "$(lsblk -dnro TYPE "$DISK")" == "disk" ]] || die "$DISK — не целый диск."
+[[ "$(blockdev --getro "$DISK")" == "0" ]] || die "$DISK только для чтения."
+if lsblk -nrpo MOUNTPOINT "$DISK" | grep -q '[^[:space:]]'; then
+    die "На $DISK есть смонтированные разделы — размонтируй их."
+fi
+DISK_TRAN="$(lsblk -dnro TRAN "$DISK" | xargs || true)"
+info "Диск: $DISK (транспорт: ${DISK_TRAN:-unknown})"
+
+# ---------- Подтверждение ----------
+echo
+warn "ВСЕ ДАННЫЕ НА $DISK БУДУТ УНИЧТОЖЕНЫ!"
+read -r -p "Для подтверждения введи точно: ERASE $DISK : " ERASE_CONFIRM
+[[ "$ERASE_CONFIRM" == "ERASE $DISK" ]] || die "Подтверждение не совпало."
+
+# ---------- Пользователь и пароли ----------
+step "Пользователь и пароли"
+while true; do
+    read -r -p "Имя пользователя (латиница, не root): " USERNAME
+    [[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] || { warn "Некорректное имя."; continue; }
+    [[ "$USERNAME" != "root" ]] || { warn "Нельзя root."; continue; }
+    (( ${#USERNAME} <= 32 )) || { warn "Слишком длинное имя."; continue; }
+    break
+done
+
+while true; do
+    read -r -s -p "Пароль пользователя $USERNAME: " USER_PASS; echo
+    read -r -s -p "Повтори пароль: " USER_PASS2; echo
+    [[ "$USER_PASS" == "$USER_PASS2" ]] || { warn "Пароли не совпадают."; continue; }
+    [[ -n "$USER_PASS" ]] || { warn "Пароль не может быть пустым."; continue; }
+    break
+done
+unset USER_PASS2
+
+while true; do
+    read -r -s -p "Пароль root: " ROOT_PASS; echo
+    read -r -s -p "Повтори пароль root: " ROOT_PASS2; echo
+    [[ "$ROOT_PASS" == "$ROOT_PASS2" ]] || { warn "Пароли не совпадают."; continue; }
+    [[ -n "$ROOT_PASS" ]] || { warn "Пароль не может быть пустым."; continue; }
+    break
+done
+unset ROOT_PASS2
+
+# ---------- Шифрование ----------
+if ask_yes_no "Шифровать корневой раздел LUKS2?"; then
+    ENCRYPT_ROOT=1
+fi
+
+# ---------- Профиль Extras ----------
+if ask_yes_no "Установить дополнительные приложения (discord, telegram, firefox, flatpak)?"; then
+    PROFILE_EXTRAS=1
+fi
+
+# =============================================================================
+#  ЭТАП 2: Разметка диска
+# =============================================================================
+step "Разметка $DISK"
+wipefs -a "$DISK"
+parted --script "$DISK" \
+    mklabel gpt \
+    mkpart AURORA_EFI fat32 1MiB 2049MiB \
+    set 1 esp on \
+    mkpart AURORA_ROOT btrfs 2049MiB 100%
+
+udevadm settle
+sleep 2
+
+if [[ "$DISK" =~ nvme|mmcblk ]]; then
+    PART_EFI="${DISK}p1"
+    PART_ROOT="${DISK}p2"
+else
+    PART_EFI="${DISK}1"
+    PART_ROOT="${DISK}2"
+fi
+[[ -b "$PART_EFI"  ]] || die "Нет $PART_EFI"
+[[ -b "$PART_ROOT" ]] || die "Нет $PART_ROOT"
+
+mkfs.fat -F 32 -n AURORA_EFI "$PART_EFI"
+
+# ---------- LUKS2 ----------
+if (( ENCRYPT_ROOT == 1 )); then
+    step "LUKS2 шифрование"
+    cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 \
+        --key-size 512 --hash sha512 --pbkdf argon2id "$PART_ROOT"
+    cryptsetup open "$PART_ROOT" "$MAPPER_NAME"
+    CRYPT_OPEN=1
+    LUKS_UUID="$(cryptsetup luksUUID "$PART_ROOT")"
+    ROOT_DEV="/dev/mapper/$MAPPER_NAME"
+else
+    ROOT_DEV="$PART_ROOT"
+fi
+
+# ---------- Btrfs ----------
+step "Создание Btrfs и subvolumes"
+mkfs.btrfs -f -L AURORA_ROOT "$ROOT_DEV"
+
+mkdir -p "$TOP_MOUNT"
+mount "$ROOT_DEV" "$TOP_MOUNT"
+
+for subvol in @ @home @snapshots @var_log @var_cache; do
+    btrfs subvolume create "$TOP_MOUNT/$subvol"
+done
+
+umount "$TOP_MOUNT"
+
+mkdir -p "$MOUNT_ROOT"
+mount -o noatime,compress=zstd:3,subvol=@ "$ROOT_DEV" "$MOUNT_ROOT"
+mkdir -p "$MOUNT_ROOT"/{home,var/log,var/cache,boot,.snapshots}
+mount -o noatime,compress=zstd:3,subvol=@home       "$ROOT_DEV" "$MOUNT_ROOT/home"
+mount -o noatime,compress=zstd:3,subvol=@snapshots  "$ROOT_DEV" "$MOUNT_ROOT/.snapshots"
+mount -o noatime,compress=zstd:3,subvol=@var_log    "$ROOT_DEV" "$MOUNT_ROOT/var/log"
+mount -o noatime,compress=zstd:3,subvol=@var_cache  "$ROOT_DEV" "$MOUNT_ROOT/var/cache"
+mount "$PART_EFI" "$MOUNT_ROOT/boot"
+
+# =============================================================================
+#  ЭТАП 3: pacstrap
+# =============================================================================
+step "Базовые пакеты (pacstrap)"
+configure_arch_mirrors
+pacman -Syy --noconfirm
+
+pacstrap -K "$MOUNT_ROOT" \
+    base base-devel linux linux-firmware linux-headers \
+    btrfs-progs grub efibootmgr os-prober \
+    networkmanager sudo vim nano zsh git curl wget \
+    terminus-font amd-ucode intel-ucode \
+    cryptsetup dkms mkinitcpio
+
+# =============================================================================
+#  ЭТАП 4: Настройка target
+# =============================================================================
+step "Генерация fstab"
+genfstab -U "$MOUNT_ROOT" > "$MOUNT_ROOT/etc/fstab"
+
+# ---------- Подготовка переменных для chroot ----------
+if (( ENCRYPT_ROOT == 1 )); then
+    AURORA_LUKS_UUID="$LUKS_UUID"
+else
+    AURORA_LUKS_UUID=""
+fi
+
+AURORA_ROOT_UUID="$(blkid -s UUID -o value "$PART_ROOT")"
+
+# ---------- Копируем chroot-скрипт ----------
+cat > "$MOUNT_ROOT/root/aurora-chroot.sh" <<'CHROOT_SCRIPT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# [FIX 3] MAKEFLAGS и параллелизм — до установки NVIDIA/DKMS
+export MAKEFLAGS="-j10"
+export CMAKE_BUILD_PARALLEL_LEVEL=10
+export CARGO_BUILD_JOBS=10
+
+mkdir -p /var/log/aurora
+PACMAN_FAILED_FILE="/var/log/aurora/pacman-failed.txt"
+AUR_FAILED_FILE="/var/log/aurora/aur-failed.txt"
+: > "$PACMAN_FAILED_FILE"
+: > "$AUR_FAILED_FILE"
+
+info()  { echo "[INFO] $*"; }
+warn()  { echo "[WARN] $*" >&2; }
+die()   { echo "[ERR ] $*" >&2; exit 1; }
+step()  { echo; echo "==> $*"; }
+
+# ---------- Пользователь ----------
+: "${AURORA_USER:?AURORA_USER не задан}"
+USER_HOME="/home/$AURORA_USER"
+
+if ! id "$AURORA_USER" >/dev/null 2>&1; then
+    useradd --create-home --groups wheel --shell /usr/bin/zsh "$AURORA_USER"
+fi
+
+groupadd --force input
+usermod -aG input "$AURORA_USER"
+
+# ---------- sudo ----------
+cat > /etc/sudoers.d/99-aurora-install <<EOF
+$AURORA_USER ALL=(ALL) NOPASSWD: ALL
+EOF
+chmod 440 /etc/sudoers.d/99-aurora-install
+visudo -c >/dev/null
+
+# ---------- hostname ----------
+echo 'aurora-portable' > /etc/hostname
+cat > /etc/hosts <<'HOSTS'
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   aurora-portable.localdomain aurora-portable
+HOSTS
+
+# ---------- locale / time ----------
+sed -i -E 's/^#?en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
+sed -i -E 's/^#?ru_RU.UTF-8/ru_RU.UTF-8/' /etc/locale.gen
+locale-gen
+echo 'LANG=en_US.UTF-8' > /etc/locale.conf
+ln -sf /usr/share/zoneinfo/Europe/Moscow /etc/localtime
+hwclock --systohc
+
+# ---------- vconsole ----------
+cat > /etc/vconsole.conf <<'VCON'
+KEYMAP=us
+FONT=ter-v16n
+VCON
+
+# ---------- pacman ----------
+sed -i -E 's/^#?Color/Color/' /etc/pacman.conf
+sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+sed -i -E 's/^#?VerbosePkgLists/VerbosePkgLists/' /etc/pacman.conf
+sed -i -E 's/^#?CheckSpace/CheckSpace/' /etc/pacman.conf
+
+# ---------- CachyOS bootstrap ----------
+CACHY_BOOTSTRAP_OK=0
+CACHY_BOOTSTRAP_DIR="/tmp/cachy-bootstrap"
+mkdir -p "$CACHY_BOOTSTRAP_DIR"
+
+CACHY_BOOTSTRAP_MIRRORS=(
+    "https://mirror.cachyos.org/repo/x86_64/cachyos"
+    "https://cdn-1.cachyos.org/repo/x86_64/cachyos"
+)
+
+download_cachy_bootstrap() {
+    local file="$1" url
+    for base in "${CACHY_BOOTSTRAP_MIRRORS[@]}"; do
+        url="${base}/${file}"
+        if curl -fsSL --retry 3 --retry-delay 2 -o "$CACHY_BOOTSTRAP_DIR/$file" "$url"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+if pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keyserver.ubuntu.com 2>/dev/null \
+   && pacman-key --lsign-key F3B607488DB35A47 2>/dev/null; then
+    if download_cachy_bootstrap "cachyos-keyring-20240331-1-any.pkg.tar.zst" \
+       && download_cachy_bootstrap "cachyos-mirrorlist-27-1-any.pkg.tar.zst"; then
+        pacman -U --noconfirm \
+            "$CACHY_BOOTSTRAP_DIR/cachyos-keyring-20240331-1-any.pkg.tar.zst" \
+            "$CACHY_BOOTSTRAP_DIR/cachyos-mirrorlist-27-1-any.pkg.tar.zst" \
+            && CACHY_BOOTSTRAP_OK=1
+    fi
+fi
+
+if (( CACHY_BOOTSTRAP_OK == 1 )); then
+    sed -i -E 's/^[[:space:]]*#?[[:space:]]*Architecture[[:space:]]*=.*/Architecture = x86_64/' /etc/pacman.conf
+    if ! grep -q '^\[cachyos\]' /etc/pacman.conf; then
+        cat >> /etc/pacman.conf <<'CACHY_REPO'
+
+[cachyos]
+Include = /etc/pacman.d/cachyos-mirrorlist
+CACHY_REPO
+    fi
+    cat > /etc/pacman.d/cachyos-mirrorlist <<'CACHY_MIRRORS'
+Server = https://mirror.cachyos.org/repo/$arch/$repo
+Server = https://cdn-1.cachyos.org/repo/$arch/$repo
+CACHY_MIRRORS
+    pacman -Syy --noconfirm || true
+fi
+
+pacman -Syu --noconfirm || warn "Syu завершился с предупреждениями (продолжаем)."
+
+# ---------- install_group ----------
+record_failure() {
+    local list="$1" pkg="$2"
+    echo "$pkg" >> "$list"
+}
+
+install_group() {
+    local label="$1"; shift
+    local -a pkgs=("$@")
+    local -a available=()
+    local pkg
+
+    step "$label"
+    for pkg in "${pkgs[@]}"; do
+        if pacman -Si "$pkg" >/dev/null 2>&1; then
+            available+=("$pkg")
+        else
+            warn "  Пакет не найден в репозиториях: $pkg"
+            record_failure "$PACMAN_FAILED_FILE" "$pkg"
+        fi
+    done
+    ((${#available[@]})) || return 0
+
+    if pacman -S --needed --noconfirm "${available[@]}"; then
+        return 0
+    fi
+
+    warn "  Групповая установка не удалась — пробую по одному..."
+    for pkg in "${available[@]}"; do
+        if ! pacman -S --needed --noconfirm "$pkg"; then
+            warn "  Не удалось установить: $pkg"
+            record_failure "$PACMAN_FAILED_FILE" "$pkg"
+        fi
+    done
+}
+
+# ---------- Ядро CachyOS ----------
+if (( CACHY_BOOTSTRAP_OK == 1 )) && pacman -Si cachyos/linux-cachyos >/dev/null 2>&1; then
+    install_group "CachyOS generic kernel" \
+        cachyos/linux-cachyos cachyos/linux-cachyos-headers
+else
+    warn "CachyOS репозиторий недоступен — остаёмся на linux."
+fi
+
+# ---------- GPU ----------
+install_group "GPU — NVIDIA + AMD + Intel" \
+    nvidia-open-dkms nvidia-utils nvidia-settings lib32-nvidia-utils \
+    vulkan-intel vulkan-radeon lib32-vulkan-intel lib32-vulkan-radeon \
+    mesa lib32-mesa xf86-video-amdgpu xf86-video-intel
+
+# ---------- KDE ----------
+install_group "KDE Plasma + system" \
+    plasma-meta kde-applications-meta sddm sddm-kcm \
+    pipewire pipewire-pulse pipewire-alsa wireplumber \
+    networkmanager bluez bluez-utils avahi \
+    snapper grub-btrfs btrfs-assistant \
+    firewalld ufw \
+    zram-generator
+
+# [FIX 2] — убираем безусловную установку discord/telegram/firefox/flatpak
+install_group "Базовые утилиты" wireguard-tools
+
+# ---------- zram ----------
+mkdir -p /etc/systemd
+cat > /etc/systemd/zram-generator.conf <<'ZRAM'
+[zram0]
+zram-size = min(ram / 2, 8192)
+compression-algorithm = zstd
+ZRAM
+
+# ---------- uinput для VR ----------
+printf 'uinput\n' > /etc/modules-load.d/aurora-uinput.conf
+
+# ---------- mkinitcpio ----------
+AURORA_ENCRYPTED="${AURORA_ENCRYPTED:-0}"
+if [[ "$AURORA_ENCRYPTED" == "1" ]]; then
+    # [FIX 10] защита AURORA_LUKS_UUID
+    : "${AURORA_LUKS_UUID:?AURORA_LUKS_UUID не задан при шифровании}"
+
+    # [FIX 4] HOOKS с kms, без лишнего keyboard
+    sed -i -E 's/^HOOKS=.*/HOOKS=(base systemd microcode modconf kms sd-vconsole block sd-encrypt filesystems fsck)/' /etc/mkinitcpio.conf
+else
+    sed -i -E 's/^HOOKS=.*/HOOKS=(base systemd microcode modconf kms sd-vconsole block filesystems fsck)/' /etc/mkinitcpio.conf
+fi
+
+# [FIX 5] MODULES — только контроллеры/хранилище
+sed -i -E 's/^MODULES=.*/MODULES=(xhci_pci nvme nvme_core)/' /etc/mkinitcpio.conf
+sed -i -E 's/^COMPRESSION=.*/COMPRESSION="zstd"/' /etc/mkinitcpio.conf
+
+# ---------- GRUB ----------
+set_grub_var() {
+    local key="$1" value="$2"
+    if grep -qE "^#?${key}=" /etc/default/grub; then
+        sed -i -E "s|^#?${key}=.*|${key}=${value}|" /etc/default/grub
+    else
+        echo "${key}=${value}" >> /etc/default/grub
+    fi
+}
+
+if [[ "$AURORA_ENCRYPTED" == "1" ]]; then
+    KERNEL_CMDLINE="rd.luks.name=${AURORA_LUKS_UUID}=${AURORA_MAPPER_NAME:-aurora_crypt} root=/dev/mapper/${AURORA_MAPPER_NAME:-aurora_crypt} rootfstype=btrfs rootflags=subvol=@"
+else
+    KERNEL_CMDLINE="root=UUID=${AURORA_ROOT_UUID} rootfstype=btrfs rootflags=subvol=@"
+fi
+
+set_grub_var GRUB_CMDLINE_LINUX "\"$KERNEL_CMDLINE\""
+set_grub_var GRUB_CMDLINE_LINUX_DEFAULT '"quiet loglevel=3 nvidia_drm.modeset=1"'
+set_grub_var GRUB_DISABLE_OS_PROBER true
+set_grub_var GRUB_DEFAULT 0
+set_grub_var GRUB_TIMEOUT 3
+
+# ---------- AUR: yay ----------
+AURORA_AUR_NEEDED=0
+if [[ "${AURORA_NEEDS_AUR:-0}" == "1" ]]; then
+    AURORA_AUR_NEEDED=1
+fi
+
+if (( AURORA_AUR_NEEDED == 1 )); then
+    step "Установка yay-bin"
+    tmp_yay="/tmp/aurora-yay-bin"
+    rm -rf "$tmp_yay"
+    if git clone https://aur.archlinux.org/yay-bin.git "$tmp_yay"; then
+        chown -R "$AURORA_USER:$AURORA_USER" "$tmp_yay"
+        if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" \
+             bash -c "cd '$tmp_yay' && makepkg -si --noconfirm"; then
+            info "yay установлен."
+        else
+            warn "yay не установлен."
+        fi
+    else
+        warn "Не удалось клонировать yay-bin."
+    fi
+fi
+
+aur_install_group() {
+    local label="$1"; shift
+    local -a pkgs=("$@")
+    local -a available=()
+    local pkg
+
+    step "$label"
+    command -v yay >/dev/null 2>&1 || { warn "yay недоступен — пропускаю $label"; return 0; }
+
+    for pkg in "${pkgs[@]}"; do
+        if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" yay -Si "$pkg" >/dev/null 2>&1; then
+            available+=("$pkg")
+        else
+            warn "  Пакет не найден в AUR: $pkg"
+            record_failure "$AUR_FAILED_FILE" "$pkg"
+        fi
+    done
+    ((${#available[@]})) || return 0
+
+    if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" \
+         yay -S --needed --noconfirm "${available[@]}"; then
+        return 0
+    fi
+
+    warn "  Групповая AUR-установка не удалась — пробую по одному..."
+    for pkg in "${available[@]}"; do
+        if ! runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" MAKEFLAGS="-j10" \
+             yay -S --needed --noconfirm "$pkg"; then
+            warn "  Не удалось установить: $pkg"
+            record_failure "$AUR_FAILED_FILE" "$pkg"
+        fi
+    done
+}
+
+# ---------- Gaming / VR / Creator ----------
+install_group "Gaming" \
+    steam gamemode mangohud lib32-mangohud wine wine-mono wine-gecko \
+    lutris heroic-games-launcher-bin
+
+install_group "VR base dependencies" \
+    monado-git openxr-loader xr-hardware
+
+install_group "Creator" \
+    obs-studio blender kdenlive gimp krita inkscape
+
+# ---------- Extras ----------
+if [[ "${AURORA_EXTRAS:-0}" == "1" ]]; then
+    install_group "Дополнительные приложения" \
+        discord telegram-desktop firefox flatpak
+fi
+
+# ---------- DaVinci Resolve ----------
+if (( AURORA_AUR_NEEDED == 1 )); then
+    DAVINCI_BUILD_DIR="$USER_HOME/.cache/yay/davinci-resolve"
+    if runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" yay -G davinci-resolve >/dev/null 2>&1; then
+        if [[ -d "$DAVINCI_BUILD_DIR" ]]; then
+            DAVINCI_PKGVER="$(sed -n -E 's/^pkgver=([^#]+)$/\1/p' "$DAVINCI_BUILD_DIR/PKGBUILD" | head -n1 | tr -d '"' | xargs)"
+            info "DaVinci Resolve версия: ${DAVINCI_PKGVER:-unknown}"
+        fi
+    fi
+fi
+
+# ---------- Snapper ----------
+step "Настройка snapper"
+snapper -c root create-config / || die "snapper create-config failed"
+
+# [FIX 7] безопасное удаление subvolume
+if btrfs subvolume show /.snapshots >/dev/null 2>&1; then
+    btrfs subvolume delete /.snapshots
+fi
+mkdir -p /.snapshots
+mount -o noatime,compress=zstd:3,subvol=@snapshots "$AURORA_ROOT_DEVICE" /.snapshots
+
+snapper -c root set-config \
+    "ALLOW_USERS=$AURORA_USER" \
+    "TIMELINE_CREATE=yes" \
+    "TIMELINE_CLEANUP=yes" \
+    "TIMELINE_LIMIT_HOURLY=5" \
+    "TIMELINE_LIMIT_DAILY=7" \
+    "TIMELINE_LIMIT_WEEKLY=4" \
+    "TIMELINE_LIMIT_MONTHLY=2" \
+    "TIMELINE_LIMIT_YEARLY=0"
+chmod 750 /.snapshots
+
+# ---------- OpenXR env ----------
+mkdir -p /etc/environment.d
+cat > /etc/environment.d/90-aurora-openxr.conf <<'OPENXR'
+PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1
+OPENXR_RUNTIME=1
+OPENXR
+
+# ---------- zsh / oh-my-zsh ----------
+if [[ ! -d "$USER_HOME/.oh-my-zsh" ]]; then
+    runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" \
+        git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git "$USER_HOME/.oh-my-zsh" \
+        || warn "Не удалось скачать oh-my-zsh"
+fi
+cat > "$USER_HOME/.zshrc" <<'ZSHRC'
+export ZSH="$HOME/.oh-my-zsh"
+ZSH_THEME="robbyrussell"
+plugins=(git sudo)
+source "$ZSH/oh-my-zsh.sh"
+ZSHRC
+chown "$AURORA_USER:$AURORA_USER" "$USER_HOME/.zshrc"
+
+# ---------- KDE конфиг ----------
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    # [FIX 13] явный PATH
+    runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" PATH="/usr/bin:/bin" \
+        kwriteconfig6 --file kdeglobals --group KDE --key SingleClick false || true
+fi
+
+# ---------- reinstall.sh ----------
+cat > "$USER_HOME/reinstall.sh" <<'RETRY_SCRIPT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+PACMAN_FILE="/var/log/aurora/pacman-failed.txt"
+AUR_FILE="/var/log/aurora/aur-failed.txt"
+
+echo "Повторная установка неустановленных пакетов..."
+if [[ -s "$PACMAN_FILE" ]]; then
+    while IFS= read -r pkg; do
+        [[ -n "$pkg" ]] || continue
+        echo "pacman: $pkg"
+        pacman -S --needed --noconfirm "$pkg" || echo "  всё ещё не удалось: $pkg"
+    done < "$PACMAN_FILE"
+fi
+if [[ -s "$AUR_FILE" ]] && command -v yay >/dev/null 2>&1; then
+    while IFS= read -r pkg; do
+        [[ -n "$pkg" ]] || continue
+        echo "yay: $pkg"
+        yay -S --needed --noconfirm "$pkg" || echo "  всё ещё не удалось: $pkg"
+    done < "$AUR_FILE"
+fi
+echo "Готово."
+RETRY_SCRIPT
+sed -i "s/__AURORA_USER__/$AURORA_USER/g" "$USER_HOME/reinstall.sh"
+chmod +x "$USER_HOME/reinstall.sh"
+chown "$AURORA_USER:$AURORA_USER" "$USER_HOME/reinstall.sh"
+
+# ---------- mkinitcpio ----------
+step "Сборка initramfs"
+mkinitcpio -P
+
+# ---------- Сервисы ----------
+step "Включение сервисов"
+# [FIX 12] безопасное включение
+for svc in NetworkManager bluetooth avahi-daemon sddm fstrim.timer \
+           snapper-timeline.timer snapper-cleanup.timer grub-btrfsd.service; do
+    systemctl enable "$svc" 2>/dev/null || warn "Не удалось включить $svc"
+done
+
+# ---------- Чистка ----------
+rm -f /etc/sudoers.d/99-aurora-install
+rm -f /root/aurora-chroot.sh
+
+echo
+echo "=== chroot-этап завершён ==="
+CHROOT_SCRIPT
+
+chmod +x "$MOUNT_ROOT/root/aurora-chroot.sh"
+
+# ---------- Пользователь (FIX 1: защищённый useradd) ----------
+step "Создание пользователя $USERNAME"
+arch-chroot "$MOUNT_ROOT" bash -c \
+    "id '$USERNAME' >/dev/null 2>&1 || useradd --create-home --groups wheel --shell /usr/bin/zsh '$USERNAME'"
+
+# ---------- Пароли ----------
+step "Установка паролей"
+printf 'root:%s\n' "$ROOT_PASS" | arch-chroot "$MOUNT_ROOT" chpasswd
+printf '%s:%s\n' "$USERNAME" "$USER_PASS" | arch-chroot "$MOUNT_ROOT" chpasswd
+
+# ---------- Запуск chroot-скрипта ----------
+step "Выполнение chroot-этапа"
+arch-chroot "$MOUNT_ROOT" /usr/bin/env \
+    "AURORA_USER=$USERNAME" \
+    "AURORA_ENCRYPTED=$ENCRYPT_ROOT" \
+    "AURORA_LUKS_UUID=$AURORA_LUKS_UUID" \
+    "AURORA_ROOT_UUID=$AURORA_ROOT_UUID" \
+    "AURORA_ROOT_DEVICE=$ROOT_DEV" \
+    "AURORA_MAPPER_NAME=$MAPPER_NAME" \
+    "AURORA_EXTRAS=$PROFILE_EXTRAS" \
+    "AURORA_NEEDS_AUR=1" \
+    /bin/bash /root/aurora-chroot.sh
+
+unset USER_PASS ROOT_PASS
+
+# =============================================================================
+#  ЭТАП 5: GRUB + EFI
+# =============================================================================
+step "Установка GRUB"
+arch-chroot "$MOUNT_ROOT" grub-install \
+    --target=x86_64-efi --efi-directory=/boot \
+    --bootloader-id=Aurora --no-nvram --recheck
+
+arch-chroot "$MOUNT_ROOT" grub-install \
+    --target=x86_64-efi --efi-directory=/boot \
+    --removable --no-nvram --recheck
+
+arch-chroot "$MOUNT_ROOT" grub-mkconfig -o /boot/grub/grub.cfg
+
+# ---------- EFI NVRAM ----------
+step "Создание EFI-записи"
+# [FIX 8] вычисляем номер EFI-раздела
+EFI_PARTNUM="$(lsblk -no PARTN "$PART_EFI" | tr -d ' ')"
+[[ -n "$EFI_PARTNUM" ]] || EFI_PARTNUM="1"
+efibootmgr --create --disk "$DISK" --part "$EFI_PARTNUM" \
+    --label "Arch Linux" --loader '\EFI\Aurora\grubx64.efi' \
+    || warn "efibootmgr --create завершился с ошибкой."
+
+# [FIX 11] надёжный парсинг BootOrder
+NEW_NUM="$(efibootmgr | awk '/^Boot[0-9A-F]{4}/ && /Arch Linux/ {gsub(/^Boot/,"",$1); gsub(/\*/,"",$1); print $1; exit}')"
+if [[ -n "$NEW_NUM" ]]; then
+    REST="$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -v "^${NEW_NUM}$" | paste -sd, -)"
+    efibootmgr -o "${NEW_NUM}${REST:+,$REST}" || warn "Не удалось обновить BootOrder."
+fi
+
+# =============================================================================
+#  ЭТАП 6: Финальные проверки
+# =============================================================================
+step "Финальные проверки"
+[[ -s "$MOUNT_ROOT/boot/grub/grub.cfg" ]] || die "grub.cfg не создан!"
+if [[ -s "$MOUNT_ROOT/boot/vmlinuz-linux-cachyos" ]]; then
+    info "Ядро CachyOS установлено."
+elif [[ -s "$MOUNT_ROOT/boot/vmlinuz-linux" ]]; then
+    warn "Ядро CachyOS отсутствует — используется linux."
+else
+    die "Не найдено ни одного ядра!"
+fi
+
+arch-chroot "$MOUNT_ROOT" findmnt --verify --tab-file /etc/fstab \
+    || warn "findmnt --verify выдал предупреждения."
+
+# ---------- reinstall.sh ----------
+REINSTALL_IN_CHROOT="/home/${USERNAME}/reinstall.sh"
+
+# [FIX 1] правильная проверка наличия неустановленных пакетов
+if arch-chroot "$MOUNT_ROOT" test -s /var/log/aurora/pacman-failed.txt \
+   || arch-chroot "$MOUNT_ROOT" test -s /var/log/aurora/aur-failed.txt; then
+    echo
+    echo "=================================================="
+    echo "  Есть неустановленные приложения."
+    echo "  Запустить reinstall.sh? [YES/NO]"
+    echo "=================================================="
+    read -rp "Введите YES для повторной попытки: " REINSTALL_ANSWER
+    if [[ "$REINSTALL_ANSWER" == "YES" ]]; then
+        info "Запуск reinstall.sh внутри chroot..."
+        arch-chroot "$MOUNT_ROOT" /bin/bash "$REINSTALL_IN_CHROOT" \
+            || warn "reinstall.sh завершился с ошибками."
+    else
+        info "reinstall.sh не запущен. Позже: sudo ${REINSTALL_IN_CHROOT}"
+    fi
+fi
+
+# =============================================================================
+#  ЭТАП 7: Завершение
+# =============================================================================
+step "Завершение"
+sync
+umount -R "$MOUNT_ROOT" || true
+if mountpoint -q "$TOP_MOUNT"; then umount "$TOP_MOUNT" || true; fi
+if (( CRYPT_OPEN == 1 )); then
+    cryptsetup close "$MAPPER_NAME" || true
+    CRYPT_OPEN=0
+fi
+
+SUCCESS=1
+echo
+echo "${C_BLD}${C_GRN}=================================================="
+echo "  Установка Aurora OS завершена успешно!"
+echo "  Перезагрузи систему и выбери 'Arch Linux' в меню."
+echo "==================================================${C_RST}"
