@@ -6,6 +6,6 @@
 ### Установка (из Live CD Arch в UEFI, нужен интернет)
 
 ```bash
-curl -LO https://raw.githubusercontent.com/8Mikhail/Arch-Linux-USB/main/arch.sh
-chmod +x arch.sh
-./arch.sh
+curl -LO https://raw.githubusercontent.com/8Mikhail/Arch-Linux-USB/main/aurora_v10.0.sh
+chmod +x aurora_v10.0.sh
+./aurora_v10.0.sh
