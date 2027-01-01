@@ -5,12 +5,17 @@
 # =============================================================================
 set -Eeuo pipefail
 
-# ---------- Цвета и логирование ----------
+# ---------- Цвета ----------
 if [[ -t 1 ]]; then
     C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YLW=$'\033[33m'
     C_BLU=$'\033[34m'; C_RST=$'\033[0m'; C_BLD=$'\033[1m'
 else
     C_RED=""; C_GRN=""; C_YLW=""; C_BLU=""; C_RST=""; C_BLD=""
+fi
+
+# ---------- Кириллица в консоли ----------
+if command -v setfont >/dev/null 2>&1; then
+    setfont cyr-sun16 2>/dev/null || setfont ter-v16n 2>/dev/null || true
 fi
 
 info()  { echo "${C_BLU}[INFO]${C_RST} $*"; }
@@ -67,24 +72,6 @@ ask_yes_no() {
         fi
         warn "Введите y/yes/да или n/no/нет."
     done
-}
-
-set_pacman_flag() {
-    local file="$1" flag="$2"
-    if grep -qE "^[[:space:]]*#?[[:space:]]*${flag}[[:space:]]*$" "$file"; then
-        sed -i -E "s|^[[:space:]]*#?[[:space:]]*${flag}[[:space:]]*$|${flag}|" "$file"
-    else
-        sed -i -E "/^\[options\]/a ${flag}" "$file"
-    fi
-}
-
-set_pacman_option() {
-    local file="$1" key="$2" value="$3"
-    if grep -qE "^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*=" "$file"; then
-        sed -i -E "s|^[[:space:]]*#?[[:space:]]*${key}[[:space:]]*=.*|${key} = ${value}|" "$file"
-    else
-        sed -i -E "/^\[options\]/a ${key} = ${value}" "$file"
-    fi
 }
 
 configure_arch_mirrors() {
@@ -315,10 +302,10 @@ echo 'LANG=en_US.UTF-8' > /etc/locale.conf
 ln -sf /usr/share/zoneinfo/Europe/Moscow /etc/localtime
 hwclock --systohc
 
-# ---------- vconsole ----------
+# ---------- vconsole (кириллица на tty) ----------
 cat > /etc/vconsole.conf <<'VCON'
 KEYMAP=us
-FONT=ter-v16n
+FONT=cyr-sun16
 VCON
 
 # ---------- pacman ----------
