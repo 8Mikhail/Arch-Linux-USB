@@ -1,0 +1,1313 @@
+#!/usr/bin/env bash
+# Aurora v9.3.2 | Arch ISO x86_64 | UEFI | USB / NVMe / SATA
+# Run as a downloaded file. Only --install is destructive.
+set -Eeuo pipefail
+
+# Cyrillic console font and US layout for LUKS input as early as possible.
+setfont cyr-sun16 2>/dev/null || true
+loadkeys us 2>/dev/null || true
+
+umask 022
+export LC_ALL=C.UTF-8
+VERSION=9.3.1
+WORK='' ROOT='' MAPPER='' OPEN=0 MOUNTED=0
+LUKS_UUID='' SWAP=0
+NET_WATCHDOG_PID=""
+NET_USE_IPV4_ONLY=0
+MIRROR_BENCH_FILE="/tmp/aurora-mirror-bench.txt"
+
+say() { printf '\n==> %s\n' "$*"; }
+die() { printf 'Ошибка — %s\n' "$*" >&2; exit 1; }
+retry() {
+    local i
+    for i in 1 2 3; do
+        if "$@"; then return 0; fi
+        if ((i < 3)); then echo 'Повтор через 5 секунд…' >&2; sleep 5; fi
+    done
+    return 1
+}
+
+# ---------- Сеть: диагностика и починка ----------
+net_dns_ok() {
+    getent hosts archlinux.org >/dev/null 2>&1 && return 0
+    curl -fsSL --max-time 4 --head https://archlinux.org/ >/dev/null 2>&1
+}
+net_ipv4_ok() { curl -fsSL --max-time 4 -4 --head https://archlinux.org/ >/dev/null 2>&1; }
+net_ipv6_ok() { curl -fsSL --max-time 4 -6 --head https://archlinux.org/ >/dev/null 2>&1; }
+net_online() {
+    for host in "https://archlinux.org/" "https://mirror.yandex.ru/" "https://1.1.1.1/"; do
+        curl -fsSL --max-time 4 --head "$host" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+configure_dns() {
+    if net_dns_ok; then return 0; fi
+    if systemctl list-unit-files 2>/dev/null | grep -q '^systemd-resolved.service'; then
+        mkdir -p /etc/systemd/resolved.conf.d
+        cat > /etc/systemd/resolved.conf.d/99-aurora-dns.conf <<'DNS'
+[Resolve]
+DNS=77.88.8.8 77.88.8.1 1.1.1.1 8.8.8.8
+FallbackDNS=9.9.9.9 8.8.4.4
+DNSOverTLS=opportunistic
+DNSSEC=allow-downgrade
+DNS
+        systemctl restart systemd-resolved 2>/dev/null || true
+        [[ -L /etc/resolv.conf ]] || ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf 2>/dev/null || true
+        sleep 2
+        net_dns_ok && return 0
+    fi
+    cp /etc/resolv.conf /etc/resolv.conf.aurora-backup 2>/dev/null || true
+    cat > /etc/resolv.conf <<'RESOLV'
+nameserver 77.88.8.8
+nameserver 77.88.8.1
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+options timeout:2 attempts:2 rotate
+RESOLV
+    sleep 1
+    net_dns_ok
+}
+configure_ipv6() {
+    if ! net_ipv4_ok; then return 1; fi
+    if net_ipv6_ok; then return 0; fi
+    if [[ -s /proc/net/if_inet6 ]]; then
+        NET_USE_IPV4_ONLY=1
+        if ! grep -q '^XferCommand' /etc/pacman.conf 2>/dev/null; then
+            sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -4 -L -C - -f -o %o %u' /etc/pacman.conf
+        fi
+        export CURL_HOME="/tmp/aurora-curl-home"
+        mkdir -p "$CURL_HOME"
+        printf -- '-4\n' > "$CURL_HOME/.curlrc"
+    fi
+    return 0
+}
+warn_net() { printf '\033[33m[WARN]\033[0m %s\n' "$*" >&2; }
+net_health_check() {
+    if ! net_online; then die 'Нет интернета. Подключи Wi-Fi (iwctl) или кабель и перезапусти.'; fi
+    configure_dns || warn_net 'DNS не починен.'
+    configure_ipv6 || warn_net 'IPv6 не проверен.'
+    return 0
+}
+net_watchdog_start() {
+    (
+        while true; do
+            sleep 30
+            if ! net_online; then
+                echo "[watchdog] $(date '+%T') — интернет пропал, чиню DNS..." >&2
+                configure_dns >/dev/null 2>&1 || true
+            fi
+        done
+    ) &
+    NET_WATCHDOG_PID=$!
+}
+net_watchdog_stop() {
+    if [[ -n "$NET_WATCHDOG_PID" ]] && kill -0 "$NET_WATCHDOG_PID" 2>/dev/null; then
+        kill "$NET_WATCHDOG_PID" 2>/dev/null || true
+        wait "$NET_WATCHDOG_PID" 2>/dev/null || true
+    fi
+    NET_WATCHDOG_PID=""
+}
+mirror_alive() {
+    local url="$1"
+    local probe="${url//\$repo/core}"
+    probe="${probe//\$arch/x86_64}"
+    probe="${probe%/}/core.db"
+    local curl_opts=(-fsSL --max-time 5 --head)
+    (( NET_USE_IPV4_ONLY == 1 )) && curl_opts+=(-4)
+    curl "${curl_opts[@]}" "$probe" >/dev/null 2>&1
+}
+mirror_rotate() {
+    local mirrorlist="${1:-/etc/pacman.d/mirrorlist}"
+    local tmp="${mirrorlist}.aurora-rot"
+    local first_url
+    first_url="$(grep -m1 '^Server' "$mirrorlist" | sed -E 's/^Server[[:space:]]*=[[:space:]]*//')"
+    [[ -n "$first_url" ]] || return 1
+    grep -v '^Server' "$mirrorlist" > "$tmp"
+    grep '^Server' "$mirrorlist" | tail -n +2 >> "$tmp"
+    echo "Server = $first_url" >> "$tmp"
+    mv "$tmp" "$mirrorlist"
+}
+configure_arch_mirrors() {
+    local mirrorlist="/etc/pacman.d/mirrorlist"
+    local tmp_list="/tmp/aurora-mirrorlist.$$"
+    : > "$tmp_list"
+    local yandex='https://mirror.yandex.ru/archlinux/$repo/os/$arch'
+    if mirror_alive "$yandex"; then
+        {
+            echo "## Russia — Yandex (priority)"
+            echo "Server = $yandex"
+            echo
+        } >> "$tmp_list"
+    fi
+    if command -v reflector >/dev/null 2>&1; then
+        local refl_out="/tmp/aurora-reflector.$$"
+        if reflector --country Russia --country Belarus --country Kazakhstan \
+            --protocol https --latest 30 --sort rate --fastest 10 --age 12 \
+            --save "$refl_out" 2>/dev/null && [[ -s "$refl_out" ]]; then
+            {
+                echo "## Russia+neighbors (reflector, sorted)"
+                grep -E '^Server\s*=' "$refl_out" || true
+                echo
+            } >> "$tmp_list"
+        fi
+        rm -f "$refl_out"
+    fi
+    if ! grep -q '^Server' "$tmp_list"; then
+        cat >> "$tmp_list" <<'STATIC_MIRRORS'
+## Russia static
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.kpfu.ru/archlinux/$repo/os/$arch
+Server = https://mirror.sitiriti.name/archlinux/$repo/os/$arch
+Server = https://mirror.truenetwork.ru/archlinux/$repo/os/$arch
+## International
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+STATIC_MIRRORS
+    fi
+    if [[ -s "$tmp_list" ]]; then
+        cp "$tmp_list" "$mirrorlist"
+    fi
+    rm -f "$tmp_list"
+}
+pacman_retry() {
+    local max_attempts="${PACMAN_RETRY_MAX:-4}" attempt=1 rc=0
+    while (( attempt <= max_attempts )); do
+        pacman "$@" && return 0
+        rc=$?
+        if (( attempt < max_attempts )); then
+            net_online || { sleep 5; configure_dns >/dev/null 2>&1 || true; }
+            mirror_rotate /etc/pacman.d/mirrorlist || true
+            sleep 2
+        fi
+        attempt=$((attempt + 1))
+    done
+    return $rc
+}
+pacstrap_retry() {
+    local max_attempts="${PACSTRAP_RETRY_MAX:-3}" attempt=1 rc=0
+    while (( attempt <= max_attempts )); do
+        pacstrap "$@" && return 0
+        rc=$?
+        if (( attempt < max_attempts )); then
+            net_online || { sleep 5; configure_dns >/dev/null 2>&1 || true; }
+            mirror_rotate /etc/pacman.d/mirrorlist || true
+            sleep 3
+        fi
+        attempt=$((attempt + 1))
+    done
+    return $rc
+}
+
+cleanup() {
+    local rc=$?
+    net_watchdog_stop
+    trap - EXIT ERR INT TERM
+    set +e
+    if ((MOUNTED)); then
+        sync
+        umount -R "$ROOT" || { echo "Не отключай SSD! Проверь findmnt -R $ROOT" >&2; exit 1; }
+    fi
+    if ((OPEN)); then cryptsetup close "$MAPPER" || exit 1; fi
+    if [[ -n $WORK ]]; then
+        rm -rf -- "$WORK/db"
+        rm -f -- "$WORK/pacman.conf" "$WORK/plan"
+        rmdir "$ROOT" "$WORK" 2>/dev/null || :
+    fi
+    if ((rc == 0 && MOUNTED)); then echo 'SSD размонтирован. Выполни reboot и выбери Aurora SSD в Boot Menu.'; fi
+    exit "$rc"
+}
+
+usage() {
+    cat <<EOF
+Aurora $VERSION • Arch Linux x86_64 UEFI • Secure Boot off
+  bash aurora_v9.3.2.sh --plan     показать состав
+  bash aurora_v9.3.2.sh --check    проверить Live ISO, диск и пакеты без разметки
+  bash aurora_v9.3.2.sh --install  СТЕРЕТЬ выбранный диск после подтверждения
+Только чистая установка. Сделай резервную копию. Подключи питание и интернет.
+ESP 4 GiB + Btrfs, LUKS2 по выбору. USB-бокс и M.2 должны показывать один
+размер логического сектора. При переносе полностью выключай компьютер.
+EOF
+}
+
+packages() {
+    PKG=(base linux-zen linux-zen-headers linux-lts linux-lts-headers
+        linux-firmware amd-ucode intel-ucode mkinitcpio dkms nvidia-open-dkms
+        snapper snap-pac cpupower
+        btrfs-progs dosfstools cryptsetup sudo nano git curl man-db zram-generator
+        networkmanager wpa_supplicant bluez bluez-utils sof-firmware alsa-utils
+        pipewire pipewire-alsa pipewire-pulse wireplumber
+        plasma-meta kde-applications-meta sddm xorg-server xorg-xwayland dolphin konsole kate ark firefox
+        noto-fonts noto-fonts-emoji ttf-liberation xdg-user-dirs xdg-desktop-portal-kde
+        mesa lib32-mesa vulkan-icd-loader lib32-vulkan-icd-loader vulkan-tools
+        vulkan-intel lib32-vulkan-intel vulkan-radeon lib32-vulkan-radeon
+        intel-media-driver switcheroo-control
+        steam wine winetricks gamemode lib32-gamemode mangohud lib32-mangohud
+        lutris gamescope vulkan-nouveau lib32-vulkan-nouveau
+        nvidia-utils lib32-nvidia-utils nvidia-prime nvidia-settings
+        zsh zsh-completions zsh-autosuggestions zsh-syntax-highlighting
+        obs-studio vlc krita blender gimp kdenlive inkscape
+        discord telegram-desktop unrar p7zip xdotool python-websockets
+        libc++ libc++abi wireguard-tools
+        jq unzip perl pacman-contrib)
+    EXTRA=(wine-mono wine-gecko lib32-pipewire lib32-libpulse lib32-alsa-plugins
+        gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav ffmpeg
+        libva-utils mesa-utils android-tools avahi nss-mdns
+        steam-devices
+        vulkan-mesa-layers lib32-vulkan-mesa-layers linux-firmware-marvell)
+}
+multilib() {
+    if ! grep -Eq '^[[:space:]]*\[multilib\]' "$1"; then
+        printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> "$1"
+    fi
+}
+identity() {
+    lsblk -bdnr -o MAJ:MIN,DISK-SEQ,SIZE,LOG-SEC,MODEL,SERIAL,WWN "$DISK"
+}
+check_disk() {
+    local nodes mounts bytes
+    [[ -b $DISK && $(lsblk -dnro TYPE "$DISK") == disk ]] || die 'Нужен целый физический диск.'
+    [[ $DISK =~ ^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+|vd[a-z]+)$ ]] || die 'Тип диска не поддерживается.'
+    [[ $(blockdev --getro "$DISK") == 0 ]] || die 'Диск только для чтения.'
+    nodes=$(lsblk -nr -o TYPE "$DISK")
+    if grep -Ev '^(disk|part)$' <<<"$nodes" >/dev/null; then die 'Обнаружены активные RAID, LVM или шифрование.'; fi
+    mounts=$(lsblk -nr -o MOUNTPOINTS "$DISK")
+    [[ -z ${mounts//[[:space:]]/} ]] || die 'Есть активный swap или смонтированный раздел, возможно Live USB.'
+    nodes=$(lsblk -nr -o FSTYPE "$DISK")
+    if grep -Ei 'iso9660|udf' <<<"$nodes" >/dev/null; then die 'Обнаружен установочный носитель.'; fi
+    bytes=$(blockdev --getsize64 "$DISK")
+    ((bytes >= (48 + SWAP)*1024**3)) || die "Нужно хотя бы $((48+SWAP)) GiB с учётом swap."
+    [[ $(identity) == "$ID" ]] || die 'Устройство изменилось, запусти заново.'
+}
+preflight() {
+    [[ $EUID == 0 && -t 0 ]] || die 'Запускай из терминала Live ISO от root.'
+    [[ -d /run/archiso && -d /sys/firmware/efi && $(uname -m) == x86_64 ]] || die 'Нужен официальный Arch ISO в режиме UEFI x86_64.'
+    [[ $(cat /sys/firmware/efi/fw_platform_size) == 64 ]] || die 'Нужен 64-битный UEFI.'
+    local f cmd
+    for f in /sys/firmware/efi/efivars/SecureBoot-*; do
+        [[ -f $f ]] || continue
+        [[ $(od -An -tu1 -j4 -N1 "$f" | tr -d ' ') == 0 ]] || die 'Отключи Secure Boot в UEFI.'
+    done
+    for cmd in pacstrap arch-chroot pacman sfdisk lsblk blockdev udevadm mkfs.fat mkfs.btrfs btrfs cryptsetup blkid wipefs; do
+        command -v "$cmd" >/dev/null || die "Нет $cmd."
+    done
+    loadkeys us
+    lsblk -e7 -o PATH,SIZE,MODEL,SERIAL,TRAN,LOG-SEC,TYPE,MOUNTPOINTS
+    read -rp 'Целый SSD, например /dev/sdb или /dev/nvme0n1: ' DISK
+    [[ $DISK == /dev/* && -b $DISK ]] || die 'Путь неверный.'
+    DISK=$(realpath -e "$DISK")
+    ID=$(identity)
+    [[ -n $ID ]] || die 'Нет идентификатора.'
+    check_disk
+    say 'Единый игровой профиль Intel / AMD / NVIDIA'
+    read -rp 'Шифрование LUKS2? Пароль при загрузке, раскладка US [y/N]: ' answer
+    case $answer in y|Y) ENC=1;; n|N|'') ENC=0;; *) die 'Ответ y или n.';; esac
+    read -rp 'Swap-файл в GiB, дополнительно к zram [0]: ' answer
+    SWAP=${answer:-0}
+    [[ $SWAP =~ ^(0|[1-9][0-9]?)$ ]] || die 'Допустимо 0–99.'
+    check_disk
+    packages
+    WORK=$(mktemp -d /run/aurora.XXXXXXXX)
+    ROOT=$WORK/root
+    chmod 711 "$WORK"
+    mkdir "$ROOT" "$WORK/db"
+    CONF=$WORK/pacman.conf
+    cp /etc/pacman.conf "$CONF"
+    multilib "$CONF"
+    say 'Проверка сети и зеркал до стирания диска'
+    net_health_check
+    configure_arch_mirrors
+    local -a pm=(pacman --config "$CONF" --dbpath "$WORK/db" --logfile /dev/null --noconfirm)
+    if ! pacman_retry "${pm[@]}" -Sy; then
+        die 'Проверь интернет, дату и зеркала Arch.'
+    fi
+    "${pm[@]}" -Sp --print-format '%n' "${PKG[@]}" >"$WORK/plan" || die 'Не удалось разрешить зависимости.'
+    printf 'Проверено пакетов с зависимостями — %s\n' "$(wc -l <"$WORK/plan")"
+    lsblk -o NAME,SIZE,FSTYPE,MODEL,SERIAL,TRAN,LOG-SEC,MOUNTPOINTS "$DISK"
+    printf 'GPU=Intel/AMD/NVIDIA  LUKS=%s  swap=%s GiB  ESP=4 GiB  / и /home на Btrfs\n' "$ENC" "$SWAP"
+}
+partition_disk() {
+    local answer part sub
+    read -rp 'Логин (латиница): ' LOGIN
+    [[ $LOGIN =~ ^[a-z][a-z0-9_-]{0,30}$ ]] || die 'Логин некорректен.'
+    case $LOGIN in root|daemon|bin|sys|nobody|ftp|dbus|mail|games|systemd*|sddm|avahi|polkitd|http|userdb) die 'Системное имя.';; esac
+    read -rp 'Часовой пояс [Europe/Helsinki]: ' ZONE
+    ZONE=${ZONE:-Europe/Helsinki}
+    [[ $ZONE =~ ^[A-Za-z0-9_+/-]+$ && -f /usr/share/zoneinfo/$ZONE ]] || die 'Нет такого часового пояса.'
+    MAPPER=aurora_crypt
+    [[ ! -e /dev/mapper/$MAPPER ]] || die 'Имя mapper занято.'
+    echo "ВНИМАНИЕ! ВСЕ РАЗДЕЛЫ И ДАННЫЕ НА $DISK БУДУТ УНИЧТОЖЕНЫ."
+    read -rp "Введи точно ERASE $DISK или Enter для отмены: " answer
+    [[ $answer == "ERASE $DISK" ]] || die 'Отмена.'
+    udevadm settle
+    check_disk
+    wipefs --all --lock=yes "$DISK"
+    udevadm settle
+    [[ $(identity) == "$ID" ]] || die 'Диск изменился после wipefs.'
+    sfdisk --lock=yes --wipe always --wipe-partitions always "$DISK" <<'GPT'
+label: gpt
+size=4GiB, type=U
+type=L
+GPT
+    udevadm settle
+    [[ $(identity) == "$ID" ]] || die 'Диск изменился.'
+    part=$DISK
+    if [[ $part =~ [0-9]$ ]]; then part+=p; fi
+    ESP=${part}1
+    DATA=${part}2
+    for part in "$ESP" "$DATA"; do
+        [[ -b $part && $(lsblk -dnro PKNAME "$part") == "${DISK##*/}" ]] || die "Не найден раздел $part."
+    done
+    mkfs.fat -F32 -n AURORA_EFI "$ESP"
+    if ((ENC)); then
+        cryptsetup luksFormat --type luks2 --verify-passphrase "$DATA"
+        LUKS_UUID=$(cryptsetup luksUUID "$DATA")
+        cryptsetup open "$DATA" "$MAPPER"
+        OPEN=1
+        DATA=/dev/mapper/$MAPPER
+    fi
+    mkfs.btrfs -f -L AURORA "$DATA"
+    FSID=$(blkid -s UUID -o value "$DATA")
+    EFIID=$(blkid -s UUID -o value "$ESP")
+    [[ -n $FSID && -n $EFIID ]] || die 'Не удалось прочитать UUID.'
+    mount "$DATA" "$ROOT"
+    MOUNTED=1
+    for sub in @ @home @snapshots @swap; do btrfs subvolume create "$ROOT/$sub"; done
+    umount "$ROOT"
+    MOUNTED=0
+    OPT=noatime,compress=zstd:3
+    mount -o "$OPT,subvol=@" "$DATA" "$ROOT"
+    MOUNTED=1
+    mkdir -p "$ROOT"/{home,.snapshots,swap,boot,etc}
+    mount -o "$OPT,subvol=@home" "$DATA" "$ROOT/home"
+    mount -o "$OPT,subvol=@snapshots" "$DATA" "$ROOT/.snapshots"
+    mount -o "$OPT,subvol=@swap" "$DATA" "$ROOT/swap"
+    mount -o umask=0077 "$ESP" "$ROOT/boot"
+    if ((SWAP)); then btrfs filesystem mkswapfile --size "${SWAP}G" "$ROOT/swap/swapfile"; fi
+}
+write_fstab() {
+    cat > "$ROOT/etc/fstab" <<EOF
+UUID=$FSID / btrfs $OPT,subvol=@ 0 0
+UUID=$FSID /home btrfs $OPT,subvol=@home 0 0
+UUID=$FSID /.snapshots btrfs $OPT,subvol=@snapshots 0 0
+UUID=$FSID /swap btrfs $OPT,subvol=@swap 0 0
+UUID=$EFIID /boot vfat umask=0077 0 2
+EOF
+    if ((SWAP)); then echo '/swap/swapfile none swap defaults,pri=10 0 0' >> "$ROOT/etc/fstab"; fi
+}
+configure_snapper() {
+    say 'Настройка Snapper и автоматических снимков'
+    arch-chroot "$ROOT" pacman -Q snapper snap-pac >/dev/null || die 'Не установлены snapper/snap-pac.'
+    umount "$ROOT/.snapshots"
+    rmdir "$ROOT/.snapshots"
+    arch-chroot "$ROOT" snapper --no-dbus -c root create-config /
+    [[ -d "$ROOT/.snapshots" ]] || die 'Snapper не создал /.snapshots.'
+    btrfs subvolume delete "$ROOT/.snapshots"
+    mkdir -m 750 "$ROOT/.snapshots"
+    mount -o "$OPT,subvol=@snapshots" "$DATA" "$ROOT/.snapshots"
+    chmod 750 "$ROOT/.snapshots"
+    arch-chroot "$ROOT" snapper --no-dbus -c root set-config \
+        'TIMELINE_CREATE=yes TIMELINE_CLEANUP=yes TIMELINE_MIN_AGE=1800 TIMELINE_LIMIT_HOURLY=6 TIMELINE_LIMIT_DAILY=7 TIMELINE_LIMIT_WEEKLY=4 TIMELINE_LIMIT_MONTHLY=3 TIMELINE_LIMIT_YEARLY=0 NUMBER_CLEANUP=yes NUMBER_LIMIT=12 NUMBER_LIMIT_IMPORTANT=5 NUMBER_MIN_AGE=1800'
+    cat > "$ROOT/etc/snap-pac.ini" <<'SNAPPAC'
+[root]
+important_packages = ["linux-zen", "linux-zen-headers", "linux-lts", "linux-lts-headers", "nvidia-open-dkms", "nvidia-utils", "lib32-nvidia-utils", "mkinitcpio", "systemd"]
+important_commands = ["pacman -Syu"]
+SNAPPAC
+    arch-chroot "$ROOT" systemctl enable snapper-timeline.timer snapper-cleanup.timer
+    [[ -s "$ROOT/etc/snapper/configs/root" ]] || die 'Не создана конфигурация Snapper root.'
+    mountpoint -q "$ROOT/.snapshots" || die '@snapshots не смонтирован на /.snapshots.'
+}
+configure() {
+    write_fstab
+    echo aurora > "$ROOT/etc/hostname"
+    echo 'LANG=ru_RU.UTF-8' > "$ROOT/etc/locale.conf"
+    printf 'KEYMAP=us\nFONT=cyr-sun16\n' > "$ROOT/etc/vconsole.conf"
+
+    cat > "$ROOT/etc/systemd/zram-generator.conf" <<'ZRAM'
+[zram0]
+zram-size = min(ram / 2, 16384)
+compression-algorithm = zstd
+swap-priority = 100
+ZRAM
+    mkdir -p "$ROOT/etc/sysctl.d"
+    cat > "$ROOT/etc/sysctl.d/99-aurora-zram.conf" <<'SYSCTL'
+vm.swappiness = 100
+vm.page-cluster = 0
+SYSCTL
+
+    mkdir -p "$ROOT/etc/profile.d"
+    cat > "$ROOT/etc/profile.d/cuda.sh" <<'CUDA'
+export CUDA_PATH=/opt/cuda
+export PATH=/opt/cuda/bin:$PATH
+CUDA
+    chmod 644 "$ROOT/etc/profile.d/cuda.sh"
+
+    mkdir -p "$ROOT/etc/environment.d"
+    cat > "$ROOT/etc/environment.d/90-aurora-openxr.conf" <<'OPENXR'
+PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1
+OPENXR
+
+    if [[ -f $ROOT/etc/bluetooth/main.conf ]] && ! grep -q '^MinConnectionInterval=' "$ROOT/etc/bluetooth/main.conf"; then
+        sed -i '/^\[LE\]/a MinConnectionInterval=7\nMaxConnectionInterval=9\nConnectionLatency=0' "$ROOT/etc/bluetooth/main.conf" || true
+    fi
+
+    mkdir -p "$ROOT/etc/X11/xorg.conf.d"
+    cat > "$ROOT/etc/X11/xorg.conf.d/00-keyboard.conf" <<'XKB'
+Section "InputClass"
+    Identifier "system-keyboard"
+    MatchIsKeyboard "on"
+    Option "XkbLayout" "us,ru"
+    Option "XkbOptions" "grp:alt_shift_toggle"
+EndSection
+XKB
+
+    mkdir -p "$ROOT/etc/skel/.config"
+    printf '[Layout]\nUse=true\nLayoutList=us,ru\nOptions=grp:alt_shift_toggle\nResetOldOptions=true\n' > "$ROOT/etc/skel/.config/kxkbrc"
+    cat > "$ROOT/etc/skel/.config/plasma-localerc" <<'LOC'
+[Formats]
+LANG=ru_RU.UTF-8
+
+[Translations]
+LANGUAGE=ru:en_US
+LOC
+
+    mkdir -p "$ROOT/usr/local/sbin"
+    cat > "$ROOT/usr/local/sbin/aurora-snapshot" <<'SNAPSHOT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+if ((EUID)); then exec sudo /usr/local/sbin/aurora-snapshot "$@"; fi
+mountpoint -q /.snapshots || { echo 'Раздел /.snapshots не смонтирован.' >&2; exit 1; }
+description=${*:-Manual Aurora system snapshot}
+exec snapper -c root create --type single --cleanup-algorithm number --description "$description"
+SNAPSHOT
+    chmod 755 "$ROOT/usr/local/sbin/aurora-snapshot"
+
+    cat > "$ROOT/usr/local/sbin/aurora-performance" <<'CPU_PERF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+mode=${1:-status}
+shopt -s nullglob
+policies=(/sys/devices/system/cpu/cpufreq/policy*)
+
+case "$mode" in
+    performance|balanced|status) ;;
+    *) echo 'Usage: aurora-performance {performance|balanced|status}' >&2; exit 2 ;;
+esac
+
+if ! grep -q 'vendor_id[[:space:]]*:[[:space:]]*AuthenticAMD' /proc/cpuinfo; then
+    echo 'Aurora CPU policy: AMD CPU not detected; no changes made.'
+    exit 0
+fi
+
+if [[ "$mode" == status ]]; then
+    for policy in "${policies[@]}"; do
+        printf '%s driver=%s governor=%s epp=%s\n' \
+            "${policy##*/}" \
+            "$(cat "$policy/scaling_driver" 2>/dev/null || echo unknown)" \
+            "$(cat "$policy/scaling_governor" 2>/dev/null || echo unknown)" \
+            "$(cat "$policy/energy_performance_preference" 2>/dev/null || echo n/a)"
+    done
+    if [[ -r /sys/devices/system/cpu/cpufreq/boost ]]; then
+        printf 'CPU boost=%s\n' "$(cat /sys/devices/system/cpu/cpufreq/boost)"
+    fi
+    exit 0
+fi
+
+for policy in "${policies[@]}"; do
+    [[ -d "$policy" ]] || continue
+    available=" $(cat "$policy/scaling_available_governors" 2>/dev/null || true) "
+    if [[ "$mode" == performance ]]; then
+        if [[ "$available" == *' performance '* && -w "$policy/scaling_governor" ]]; then
+            printf '%s\n' performance > "$policy/scaling_governor"
+        fi
+        if [[ -w "$policy/energy_performance_preference" ]]; then
+            prefs=" $(cat "$policy/energy_performance_available_preferences" 2>/dev/null || true) "
+            if [[ "$prefs" == *' performance '* ]]; then
+                printf '%s\n' performance > "$policy/energy_performance_preference"
+            fi
+        fi
+    else
+        if [[ "$available" == *' schedutil '* && -w "$policy/scaling_governor" ]]; then
+            printf '%s\n' schedutil > "$policy/scaling_governor"
+        elif [[ "$available" == *' powersave '* && -w "$policy/scaling_governor" ]]; then
+            printf '%s\n' powersave > "$policy/scaling_governor"
+        fi
+        if [[ -w "$policy/energy_performance_preference" ]]; then
+            prefs=" $(cat "$policy/energy_performance_available_preferences" 2>/dev/null || true) "
+            if [[ "$prefs" == *' balance_performance '* ]]; then
+                printf '%s\n' balance_performance > "$policy/energy_performance_preference"
+            elif [[ "$prefs" == *' balance_power '* ]]; then
+                printf '%s\n' balance_power > "$policy/energy_performance_preference"
+            fi
+        fi
+    fi
+done
+
+if [[ -w /sys/devices/system/cpu/cpufreq/boost ]]; then
+    printf '1\n' > /sys/devices/system/cpu/cpufreq/boost
+fi
+echo "Aurora CPU policy applied: $mode (hardware thermal and power limits remain active)."
+CPU_PERF
+    chmod 755 "$ROOT/usr/local/sbin/aurora-performance"
+    cat > "$ROOT/etc/systemd/system/aurora-performance.service" <<'CPU_UNIT'
+[Unit]
+Description=Aurora AMD CPU high-performance policy
+After=systemd-modules-load.service
+Before=graphical.target
+ConditionPathExists=/sys/devices/system/cpu/cpufreq
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aurora-performance performance
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+CPU_UNIT
+
+    mkdir -p "$ROOT/etc/systemd/system" "$ROOT/usr/local/libexec"
+    cat > "$ROOT/usr/local/libexec/aurora-gpu" <<'GPU_HELPER'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+rc=0
+found=0
+for dev in /sys/bus/pci/devices/*; do
+    [[ -r $dev/vendor && -r $dev/class ]] || continue
+    [[ $(<"$dev/vendor") == 0x10de && $(<"$dev/class") == 0x03* ]] || continue
+    found=1
+    if [[ ! -L $dev/driver ]]; then
+        if ! modprobe nvidia; then
+            echo "NVIDIA Open module could not load for ${dev##*/}" >&2
+            rc=1
+            continue
+        fi
+        modprobe nvidia_modeset || rc=1
+        modprobe nvidia_drm || rc=1
+    fi
+    if [[ -L $dev/driver ]]; then
+        echo "${dev##*/} -> $(readlink "$dev/driver")"
+    else
+        echo "No driver claimed ${dev##*/}" >&2
+        rc=1
+    fi
+done
+(( found == 1 )) || echo 'No NVIDIA PCI display device detected; native Intel/AMD driver path is unchanged.'
+exit "$rc"
+GPU_HELPER
+    chmod 755 "$ROOT/usr/local/libexec/aurora-gpu"
+    cat > "$ROOT/etc/systemd/system/aurora-gpu.service" <<'GPU_UNIT'
+[Unit]
+Description=Aurora NVIDIA Open driver loader
+After=systemd-modules-load.service systemd-udev-trigger.service
+Before=display-manager.service
+ConditionKernelCommandLine=!nomodeset
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/aurora-gpu
+TimeoutStartSec=30
+
+[Install]
+WantedBy=graphical.target
+GPU_UNIT
+
+    cat > "$ROOT/usr/local/sbin/aurora-backup-boot" <<'BOOTBACKUP'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ $EUID -eq 0 ]] || { echo 'Run as root.' >&2; exit 1; }
+mountpoint -q /boot || { echo '/boot is not mounted.' >&2; exit 1; }
+[[ $(findmnt -n -o FSTYPE /boot) == vfat ]] || { echo '/boot is not the expected FAT EFI partition.' >&2; exit 1; }
+base=/var/lib/aurora/boot-backups
+mkdir -p "$base" /var/lib/aurora
+id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+dest="$base/$id"
+mkdir -p "$dest/loader"
+for f in /boot/vmlinuz-linux-zen /boot/vmlinuz-linux-lts /boot/initramfs-linux-zen.img /boot/initramfs-linux-lts.img; do
+    [[ -s $f ]] || { echo "Missing required boot file: $f" >&2; exit 1; }
+    cp -a -- "$f" "$dest/"
+done
+[[ -s /boot/loader/loader.conf ]] || { echo 'Missing loader.conf.' >&2; exit 1; }
+[[ -d /boot/loader/entries ]] || { echo 'Missing loader entries.' >&2; exit 1; }
+cp -a /boot/loader/loader.conf "$dest/loader/loader.conf"
+mkdir -p "$dest/loader/entries"
+for f in /boot/loader/entries/aurora-*.conf; do
+    if [[ -s $f ]]; then cp -a -- "$f" "$dest/loader/entries/"; fi
+done
+: > "$dest/kernel-versions.txt"
+for kernel in linux-zen linux-lts; do
+    found=0
+    for pkgbase in /usr/lib/modules/*/pkgbase; do
+        [[ -s $pkgbase ]] || continue
+        if [[ $(<"$pkgbase") == "$kernel" ]]; then
+            release=${pkgbase%/pkgbase}
+            release=${release##*/}
+            printf '%s %s\n' "$kernel" "$release" >> "$dest/kernel-versions.txt"
+            found=1
+        fi
+    done
+    (( found )) || { echo "Missing installed module tree for $kernel." >&2; exit 1; }
+done
+zen_entry_found=0
+for f in "$dest"/loader/entries/aurora-99-zen*.conf; do
+    if [[ -s $f ]]; then zen_entry_found=1; break; fi
+done
+(( zen_entry_found )) || { echo 'Missing Aurora Zen boot entry.' >&2; exit 1; }
+[[ -s "$dest/loader/entries/aurora-10-lts.conf" ]] || { echo 'Missing Aurora LTS boot entry.' >&2; exit 1; }
+[[ -s "$dest/loader/entries/aurora-00-rescue.conf" ]] || { echo 'Missing Aurora rescue boot entry.' >&2; exit 1; }
+if [[ -s /boot/EFI/BOOT/BOOTX64.EFI ]]; then
+    mkdir -p "$dest/EFI/BOOT"
+    cp -a /boot/EFI/BOOT/BOOTX64.EFI "$dest/EFI/BOOT/"
+fi
+if [[ -s /boot/EFI/systemd/systemd-bootx64.efi ]]; then
+    mkdir -p "$dest/EFI/systemd"
+    cp -a /boot/EFI/systemd/systemd-bootx64.efi "$dest/EFI/systemd/"
+fi
+[[ -s "$dest/EFI/BOOT/BOOTX64.EFI" ]] || { echo 'Missing fallback EFI bootloader.' >&2; exit 1; }
+printf '%s\n' "$id" > /var/lib/aurora/boot-backup-id.new
+mv -f /var/lib/aurora/boot-backup-id.new /var/lib/aurora/boot-backup-id
+sync
+mapfile -t old < <(find "$base" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -r)
+for ((i=4; i<${#old[@]}; i++)); do
+    [[ ${old[$i]} == "$id" ]] || rm -rf -- "$base/${old[$i]}"
+done
+printf 'EFI backup saved as %s\n' "$id"
+BOOTBACKUP
+    chmod 755 "$ROOT/usr/local/sbin/aurora-backup-boot"
+
+    cat > "$ROOT/usr/local/sbin/aurora-rearm-zen" <<'REARM'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ $EUID -eq 0 ]] || { echo 'Run as root.' >&2; exit 1; }
+dir=/boot/loader/entries
+stable="$dir/aurora-99-zen.conf"
+counted="$dir/aurora-99-zen+3-0.conf"
+[[ -d $dir ]] || { echo 'systemd-boot entries directory is missing.' >&2; exit 1; }
+entry=''
+if [[ -s $stable ]]; then
+    entry=$stable
+else
+    for f in "$dir"/aurora-99-zen+*.conf; do
+        [[ -s $f ]] || continue
+        entry=$f
+        break
+    done
+fi
+[[ -n $entry ]] || { echo 'No existing Aurora Zen boot entry to re-arm.' >&2; exit 1; }
+tmp="$dir/.aurora-99-zen.$$.conf"
+cp -a -- "$entry" "$tmp"
+for f in "$dir"/aurora-99-zen*.conf; do
+    [[ -e $f ]] || continue
+    rm -f -- "$f"
+done
+mv -f -- "$tmp" "$counted"
+sync
+REARM
+    chmod 755 "$ROOT/usr/local/sbin/aurora-rearm-zen"
+
+    cat > "$ROOT/usr/local/sbin/aurora-post-kernel-update" <<'POSTUPDATE'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+/usr/local/sbin/aurora-rearm-zen
+/usr/local/sbin/aurora-backup-boot
+snapper -c root create --type single --cleanup-algorithm number \
+    --description 'Aurora synchronized post-kernel/EFI update' --userdata important=yes
+POSTUPDATE
+    chmod 755 "$ROOT/usr/local/sbin/aurora-post-kernel-update"
+
+    cat > "$ROOT/usr/local/sbin/aurora-boot-health" <<'BOOTHEALTH'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fail() { echo "Aurora boot health check failed: $*" >&2; exit 1; }
+[[ $(findmnt -n -o FSTYPE /) == btrfs ]] || fail 'root filesystem is not Btrfs'
+rootfs=$(findmnt -n -o FSROOT /)
+[[ $rootfs == /@ || $rootfs == @ ]] || fail "root subvolume is not @ (found: $rootfs)"
+mountpoint -q /boot || fail '/boot is not mounted'
+[[ $(findmnt -n -o FSTYPE /boot) == vfat ]] || fail '/boot is not vfat'
+systemctl is-active --quiet NetworkManager || fail 'NetworkManager is not active'
+systemctl is-active --quiet sddm || fail 'SDDM is not active'
+systemctl is-active --quiet aurora-performance.service || fail 'CPU policy service is not active'
+for dev in /sys/bus/pci/devices/*; do
+    [[ -r $dev/vendor && -r $dev/class ]] || continue
+    if [[ $(<"$dev/vendor") == 0x10de && $(<"$dev/class") == 0x03* ]]; then
+        systemctl is-active --quiet aurora-gpu.service || fail 'NVIDIA module loader failed'
+        /usr/bin/nvidia-smi -L >/dev/null 2>&1 || fail 'nvidia-smi cannot query the GPU'
+        break
+    fi
+done
+echo 'Aurora boot health checks passed.'
+BOOTHEALTH
+    chmod 755 "$ROOT/usr/local/sbin/aurora-boot-health"
+
+    cat > "$ROOT/etc/systemd/system/aurora-boot-health.service" <<'BOOTUNIT'
+[Unit]
+Description=Aurora essential boot health gate for systemd-boot counting
+After=default.target graphical.target multi-user.target
+Before=boot-complete.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aurora-boot-health
+RemainAfterExit=yes
+
+[Install]
+RequiredBy=boot-complete.target
+BOOTUNIT
+
+    mkdir -p "$ROOT/etc/pacman.d/hooks"
+    cat > "$ROOT/etc/pacman.d/hooks/00-aurora-boot-backup.hook" <<'PREHOOK'
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = linux-zen
+Target = linux-lts
+Target = nvidia-open-dkms
+Target = nvidia-utils
+Target = mkinitcpio
+Target = systemd
+
+[Action]
+Description = Aurora: backing up current EFI boot files before transaction
+When = PreTransaction
+Exec = /usr/local/sbin/aurora-backup-boot
+PREHOOK
+    cat > "$ROOT/etc/pacman.d/hooks/zzz-aurora-post-kernel-update.hook" <<'POSTHOOK'
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux-zen
+Target = linux-lts
+Target = nvidia-open-dkms
+Target = nvidia-utils
+Target = mkinitcpio
+Target = systemd
+
+[Action]
+Description = Aurora: re-arming boot assessment and snapshotting matching EFI files
+When = PostTransaction
+Exec = /usr/local/sbin/aurora-post-kernel-update
+POSTHOOK
+
+    cat > "$ROOT/usr/local/sbin/aurora-recovery-live" <<'RECOVERYLIVE'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+TOP=/mnt/aurora-recovery-top
+ESP_MNT=/mnt/aurora-recovery-esp
+MAPPER=aurora_recovery
+OPEN=0
+MOUNTED_TOP=0
+MOUNTED_ESP=0
+usage() {
+    cat <<'EOF'
+Aurora Recovery 9.3.1 (Arch Live ISO, UEFI)
+  bash aurora-recovery-live.sh --list
+  bash aurora-recovery-live.sh --restore SNAPSHOT_ID
+EOF
+}
+die() { echo "Ошибка: $*" >&2; exit 1; }
+copy_efi_from_backup() {
+    local backup=$1 f zen_source=''
+    for f in vmlinuz-linux-zen vmlinuz-linux-lts initramfs-linux-zen.img initramfs-linux-lts.img; do
+        cp -f -- "$backup/$f" "$ESP_MNT/$f" || return 1
+    done
+    mkdir -p "$ESP_MNT/loader/entries"
+    cp -f -- "$backup/loader/loader.conf" "$ESP_MNT/loader/loader.conf" || return 1
+    for f in "$ESP_MNT"/loader/entries/aurora-*.conf; do [[ -e $f ]] && rm -f -- "$f"; done
+    local copied_entries=0
+    for f in "$backup"/loader/entries/aurora-*.conf; do
+        [[ -s $f ]] || continue
+        cp -f -- "$f" "$ESP_MNT/loader/entries/" || return 1
+        copied_entries=$((copied_entries + 1))
+    done
+    (( copied_entries >= 3 )) || return 1
+    [[ -s $ESP_MNT/loader/entries/aurora-10-lts.conf ]] || return 1
+    [[ -s $ESP_MNT/loader/entries/aurora-00-rescue.conf ]] || return 1
+    if [[ -s $backup/EFI/BOOT/BOOTX64.EFI ]]; then
+        mkdir -p "$ESP_MNT/EFI/BOOT"
+        cp -f -- "$backup/EFI/BOOT/BOOTX64.EFI" "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" || return 1
+    fi
+    if [[ -s $backup/EFI/systemd/systemd-bootx64.efi ]]; then
+        mkdir -p "$ESP_MNT/EFI/systemd"
+        cp -f -- "$backup/EFI/systemd/systemd-bootx64.efi" "$ESP_MNT/EFI/systemd/systemd-bootx64.efi" || return 1
+    fi
+    for f in "$ESP_MNT"/loader/entries/aurora-99-zen*.conf; do
+        [[ -s $f ]] && { zen_source=$f; break; }
+    done
+    [[ -n $zen_source ]] || return 1
+    if [[ $zen_source != "$ESP_MNT/loader/entries/aurora-99-zen+3-0.conf" ]]; then
+        cp -f -- "$zen_source" "$ESP_MNT/loader/entries/aurora-99-zen+3-0.conf" || return 1
+        for f in "$ESP_MNT"/loader/entries/aurora-99-zen*.conf; do
+            [[ $f == "$ESP_MNT/loader/entries/aurora-99-zen+3-0.conf" ]] || rm -f -- "$f"
+        done
+    fi
+    sync
+}
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+    set +e
+    ((MOUNTED_ESP)) && umount "$ESP_MNT"
+    ((MOUNTED_TOP)) && umount "$TOP"
+    ((OPEN)) && cryptsetup close "$MAPPER"
+    exit "$rc"
+}
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+[[ ${1:-} == --list || ${1:-} == --restore ]] || { usage; exit 2; }
+MODE=$1
+SNAP_ID=${2:-}
+if [[ $MODE == --restore ]]; then
+    [[ $SNAP_ID =~ ^[0-9]+$ ]] || die 'Укажи числовой ID снимка: --restore ID.'
+    [[ $# == 2 ]] || die 'Лишние аргументы.'
+else
+    [[ $# == 1 ]] || die 'Для --list аргументы не нужны.'
+fi
+[[ $EUID -eq 0 ]] || die 'Запусти от root.'
+[[ -d /run/archiso ]] || die 'Запускай из официального Arch Live ISO.'
+for cmd in lsblk realpath blockdev blkid mount umount btrfs cryptsetup sfdisk findmnt; do
+    command -v "$cmd" >/dev/null || die "Нет команды $cmd в Live ISO."
+done
+mkdir -p "$TOP" "$ESP_MNT"
+trap cleanup EXIT
+lsblk -e7 -o PATH,SIZE,MODEL,SERIAL,TRAN,LOG-SEC,TYPE,MOUNTPOINTS
+read -rp 'Диск с Aurora (целый диск, например /dev/sdb): ' DISK
+[[ $DISK == /dev/* && -b $DISK ]] || die 'Путь к диску неверен.'
+DISK=$(realpath -e "$DISK")
+[[ $(lsblk -dnro TYPE "$DISK") == disk ]] || die 'Нужен целый диск.'
+[[ $DISK =~ ^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+|vd[a-z]+)$ ]] || die 'Тип диска не поддерживается.'
+mounts=$(lsblk -nr -o MOUNTPOINTS "$DISK")
+[[ -z ${mounts//[[:space:]]/} ]] || die 'На выбранном диске есть активные монтирования или swap.'
+part=$DISK
+[[ $part =~ [0-9]$ ]] && part+=p
+ESP_PART=${part}1
+DATA_PART=${part}2
+[[ -b $ESP_PART && -b $DATA_PART ]] || die 'Не найдены разделы ESP и Btrfs.'
+[[ $(lsblk -dnro PKNAME "$ESP_PART") == "${DISK##*/}" ]] || die 'ESP не принадлежит выбранному диску.'
+[[ $(lsblk -dnro PKNAME "$DATA_PART") == "${DISK##*/}" ]] || die 'Раздел данных не принадлежит выбранному диску.'
+FS_TYPE=$(blkid -s TYPE -o value "$DATA_PART" || true)
+if [[ $FS_TYPE == crypto_LUKS ]]; then
+    cryptsetup open "$DATA_PART" "$MAPPER"
+    OPEN=1
+    DATA_DEV=/dev/mapper/$MAPPER
+else
+    DATA_DEV=$DATA_PART
+fi
+[[ $(blkid -s TYPE -o value "$DATA_DEV" || true) == btrfs ]] || die 'Раздел данных не является Btrfs.'
+mount -o subvolid=5 "$DATA_DEV" "$TOP"
+MOUNTED_TOP=1
+[[ -d $TOP/@ && -d $TOP/@snapshots ]] || die 'Не найдены @ и @snapshots. Это не распознанная раскладка Aurora.'
+mount -o umask=0077 "$ESP_PART" "$ESP_MNT"
+MOUNTED_ESP=1
+[[ -d $ESP_MNT/loader/entries ]] || die 'На ESP отсутствуют записи systemd-boot.'
+printf '\nСнимки Snapper:\n'
+found=0
+for info in "$TOP/@snapshots"/*/info.xml; do
+    [[ -s $info ]] || continue
+    id=${info%/info.xml}; id=${id##*/}
+    [[ $id =~ ^[0-9]+$ && -d "$TOP/@snapshots/$id/snapshot" ]] || continue
+    date=$(sed -n 's|.*<date>\(.*\)</date>.*|\1|p' "$info" | head -n1)
+    desc=$(sed -n 's|.*<description>\(.*\)</description>.*|\1|p' "$info" | head -n1)
+    printf '  ID %-6s  %-24s  %s\n' "$id" "${date:-unknown date}" "${desc:-no description}"
+    found=1
+done
+((found)) || die 'Снимки Snapper не найдены.'
+[[ $MODE == --list ]] && { echo 'Список показан. Диск не изменён.'; exit 0; }
+SRC="$TOP/@snapshots/$SNAP_ID/snapshot"
+INFO="$TOP/@snapshots/$SNAP_ID/info.xml"
+[[ -s $INFO && -d $SRC ]] || die "Снимок $SNAP_ID не найден."
+btrfs subvolume show "$SRC" >/dev/null || die 'Выбранный snapshot не является Btrfs subvolume.'
+[[ -s $SRC/etc/fstab && -s $SRC/var/lib/aurora/boot-backup-id ]] || die 'Снимок не содержит Aurora fstab или EFI backup marker.'
+BOOT_ID=$(<"$SRC/var/lib/aurora/boot-backup-id")
+[[ $BOOT_ID =~ ^[A-Za-z0-9T._-]+$ ]] || die 'EFI backup marker повреждён.'
+BOOT_BACKUP="$SRC/var/lib/aurora/boot-backups/$BOOT_ID"
+[[ -d $BOOT_BACKUP ]] || die "Для снимка отсутствует связанная копия EFI: $BOOT_ID. Восстановление отменено."
+for f in vmlinuz-linux-zen vmlinuz-linux-lts initramfs-linux-zen.img initramfs-linux-lts.img; do
+    [[ -s $BOOT_BACKUP/$f ]] || die "В копии EFI отсутствует $f. Восстановление отменено."
+done
+[[ -s $BOOT_BACKUP/EFI/BOOT/BOOTX64.EFI ]] || die 'В копии EFI отсутствует резервный EFI-загрузчик.'
+[[ -s $BOOT_BACKUP/kernel-versions.txt ]] || die 'В копии EFI отсутствует манифест версий ядер.'
+for kernel in linux-zen linux-lts; do
+    release=$(awk -v k="$kernel" '$1 == k {print $2; exit}' "$BOOT_BACKUP/kernel-versions.txt")
+    [[ -n $release && -s "$SRC/usr/lib/modules/$release/pkgbase" ]] || die "В выбранном снимке нет модулей $kernel, соответствующих EFI-копии."
+    [[ $(<"$SRC/usr/lib/modules/$release/pkgbase") == "$kernel" ]] || die "Манифест модулей $kernel не совпадает."
+done
+[[ -s $BOOT_BACKUP/loader/loader.conf && -s $BOOT_BACKUP/loader/entries/aurora-10-lts.conf ]] || die 'В копии EFI нет корректных записей systemd-boot.'
+[[ -s $BOOT_BACKUP/loader/entries/aurora-00-rescue.conf ]] || die 'В копии EFI отсутствует консольная rescue-запись.'
+zen_backup_found=0
+for f in "$BOOT_BACKUP"/loader/entries/aurora-99-zen*.conf; do
+    if [[ -s $f ]]; then zen_backup_found=1; break; fi
+done
+(( zen_backup_found )) || die 'В копии EFI нет записи Zen.'
+OLD_BOOT_ID=$(<"$TOP/@/var/lib/aurora/boot-backup-id")
+[[ $OLD_BOOT_ID =~ ^[A-Za-z0-9T._-]+$ ]] || die 'Текущая копия EFI не определена.'
+OLD_BOOT_BACKUP="$TOP/@/var/lib/aurora/boot-backups/$OLD_BOOT_ID"
+[[ -d $OLD_BOOT_BACKUP ]] || die 'Нет backup EFI текущей системы; безопасный откат при ошибке невозможен.'
+[[ -w $ESP_MNT ]] || die 'ESP недоступен для записи.'
+TEST_FILE="$ESP_MNT/.aurora-recovery-write-test"
+: > "$TEST_FILE" || die 'Не удалось записать на ESP.'
+rm -f "$TEST_FILE"
+printf '\nБудет восстановлен снимок ID=%s: %s\n' "$SNAP_ID" "$(sed -n 's|.*<description>\(.*\)</description>.*|\1|p' "$INFO" | head -n1)"
+printf 'Связанный backup EFI: %s\n' "$BOOT_ID"
+read -rp "Для подтверждения введи RESTORE $DISK SNAPSHOT $SNAP_ID: " confirm
+[[ $confirm == "RESTORE $DISK SNAPSHOT $SNAP_ID" ]] || die 'Отменено. Никаких изменений не сделано.'
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+OLD="$TOP/@aurora-before-restore-$STAMP"
+NEW="$TOP/@aurora-restore-new-$STAMP"
+[[ ! -e $OLD && ! -e $NEW ]] || die 'Имя резервного subvolume уже занято.'
+btrfs subvolume snapshot "$SRC" "$NEW" || die 'Не удалось подготовить новый корневой subvolume.'
+btrfs subvolume snapshot "$TOP/@" "$OLD" || { btrfs subvolume delete "$NEW" || true; die 'Не удалось сохранить текущий корень.'; }
+if ! copy_efi_from_backup "$BOOT_BACKUP"; then
+    copy_efi_from_backup "$OLD_BOOT_BACKUP" || true
+    btrfs subvolume delete "$NEW" || true
+    btrfs subvolume delete "$OLD" || true
+    die 'Не удалось восстановить EFI; текущий корень не изменён.'
+fi
+if ! btrfs subvolume delete "$TOP/@"; then
+    copy_efi_from_backup "$OLD_BOOT_BACKUP" || true
+    btrfs subvolume delete "$NEW" || true
+    die "Не удалось освободить имя @. Текущий корень сохранён."
+fi
+if ! mv -- "$NEW" "$TOP/@"; then
+    btrfs subvolume snapshot "$OLD" "$TOP/@" || echo 'КРИТИЧНО: не удалось вернуть старый @; копия сохранена отдельно.' >&2
+    copy_efi_from_backup "$OLD_BOOT_BACKUP" || echo 'КРИТИЧНО: не удалось восстановить прежние EFI-файлы.' >&2
+    die 'Не удалось установить восстановленный корень. Резервная копия сохранена.'
+fi
+echo
+echo 'Восстановление завершено.'
+echo "Старый корень сохранён: ${OLD##*/}"
+echo "Восстановлен Snapper snapshot: $SNAP_ID"
+echo 'Перезагрузи компьютер, выбери Aurora в Boot Menu и проверь систему.'
+RECOVERYLIVE
+    chmod 755 "$ROOT/usr/local/sbin/aurora-recovery-live"
+
+    local enc_hook=''
+    if ((ENC)); then enc_hook='sd-encrypt'; fi
+    cat >> "$ROOT/etc/mkinitcpio.conf" <<EOF
+# No autodetect — include storage and keyboard drivers for other machines.
+MODULES=(xhci_pci ehci_pci usb_storage uas sd_mod nvme ahci vmd btrfs)
+HOOKS=(base systemd microcode modconf keyboard sd-vconsole block $enc_hook filesystems fsck)
+COMPRESSION="zstd"
+EOF
+
+    arch-chroot "$ROOT" /bin/bash -s -- "$LOGIN" "$ZONE" <<'TARGET'
+set -euo pipefail
+ln -sf "/usr/share/zoneinfo/$2" /etc/localtime
+sed -i -E 's/^#(ru_RU.UTF-8 UTF-8|en_US.UTF-8 UTF-8)/\1/' /etc/locale.gen
+locale-gen
+useradd -m -G wheel -s /usr/bin/zsh "$1"
+printf '%%wheel ALL=(ALL:ALL) ALL\n' >/etc/sudoers.d/10-aurora
+chmod 0440 /etc/sudoers.d/10-aurora
+visudo -c
+passwd -l root
+systemctl enable aurora-gpu.service aurora-performance.service aurora-boot-health.service NetworkManager bluetooth sddm systemd-timesyncd switcheroo-control
+mkinitcpio -P
+bootctl --esp-path=/boot --no-variables install
+if [[ -f /usr/lib/systemd/system/systemd-boot-update.service ]]; then
+    systemctl enable systemd-boot-update.service
+fi
+TARGET
+
+    say "Задай пароль $LOGIN для входа и sudo. Вход root заблокирован."
+    arch-chroot "$ROOT" passwd "$LOGIN"
+
+    arch-chroot "$ROOT" runuser -l "$LOGIN" -c "git clone --depth=1 https://github.com/ohmyzsh/ohmyzsh.git ~/.oh-my-zsh" \
+        || echo 'Предупреждение: Oh My Zsh не установлен' >&2
+    cat > "$ROOT/home/$LOGIN/.zshrc" <<'ZSHRC'
+export ZSH="$HOME/.oh-my-zsh"
+ZSH_THEME="robbyrussell"
+plugins=(git sudo)
+[[ -r "$ZSH/oh-my-zsh.sh" ]] && source "$ZSH/oh-my-zsh.sh"
+[[ -r /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh ]] && source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
+[[ -r /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]] && source /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+ZSHRC
+    arch-chroot "$ROOT" chown "$LOGIN:$LOGIN" "/home/$LOGIN/.zshrc"
+    arch-chroot "$ROOT" chown -R "$LOGIN:$LOGIN" "/home/$LOGIN/.oh-my-zsh" 2>/dev/null || true
+
+    mkdir -p "$ROOT/home/$LOGIN/.config/systemd/user/plasma-plasmashell.service.d"
+    cat > "$ROOT/home/$LOGIN/.config/systemd/user/plasma-plasmashell.service.d/override.conf" <<'OVR'
+[Service]
+Environment=QSG_RHI_BACKEND=vulkan
+OVR
+    arch-chroot "$ROOT" chown -R "$LOGIN:$LOGIN" "/home/$LOGIN/.config/systemd"
+
+    mkdir -p "$ROOT/home/$LOGIN/.config"
+    cp "$ROOT/etc/skel/.config/plasma-localerc" "$ROOT/home/$LOGIN/.config/plasma-localerc"
+    cp "$ROOT/etc/skel/.config/kxkbrc" "$ROOT/home/$LOGIN/.config/kxkbrc"
+    arch-chroot "$ROOT" chown "$LOGIN:$LOGIN" "/home/$LOGIN/.config/plasma-localerc" "/home/$LOGIN/.config/kxkbrc"
+}
+configure_aur() {
+    say 'Установка yay и AUR-пакетов'
+    cat > "$ROOT/etc/sudoers.d/99-aurora-aur" <<EOF
+$LOGIN ALL=(ALL) NOPASSWD: ALL
+EOF
+    chmod 0440 "$ROOT/etc/sudoers.d/99-aurora-aur"
+    arch-chroot "$ROOT" visudo -c >/dev/null
+
+    local tmp_yay="/tmp/aurora-yay-bin"
+    arch-chroot "$ROOT" rm -rf "$tmp_yay"
+    if ! arch-chroot "$ROOT" runuser -l "$LOGIN" -c \
+        "git clone --depth=1 https://aur.archlinux.org/yay-bin.git '$tmp_yay' && cd '$tmp_yay' && MAKEFLAGS='-j10' makepkg -si --noconfirm"; then
+        echo 'Предупреждение: yay-bin не собрался — AUR-пакеты пропущены' >&2
+        rm -f "$ROOT/etc/sudoers.d/99-aurora-aur"
+        return 0
+    fi
+    arch-chroot "$ROOT" rm -rf "$tmp_yay"
+
+    local -a aur_pkgs=(
+        ttf-ms-fonts
+        yandex-browser
+        yandex-music
+        onlyoffice-bin
+        amneziavpn-bin
+        powershell-bin
+        monado-git
+        envision-xr-git
+        waywallen
+        waywallen-display
+        protonup-qt
+        xpadneo-dkms
+        game-devices-udev
+        python-gevent-eventemitter
+        xrizer-git
+        xrizer-common-git
+        cnmatrix
+        libuvc
+        openhmd
+        xr-hardware
+        openxr-loader-git
+        portproton
+        wivrn-dashboard
+        wivrn-server
+        resolve-update
+    )
+
+    say "AUR: ${#aur_pkgs[@]} пакетов (сборка займёт 20–60 минут)"
+    local pkg failed=()
+    if ! arch-chroot "$ROOT" runuser -l "$LOGIN" -c \
+        "MAKEFLAGS='-j10' CMAKE_BUILD_PARALLEL_LEVEL=10 CARGO_BUILD_JOBS=10 yay -S --needed --noconfirm ${aur_pkgs[*]}"; then
+        for pkg in "${aur_pkgs[@]}"; do
+            if ! arch-chroot "$ROOT" runuser -l "$LOGIN" -c \
+                "MAKEFLAGS='-j10' CMAKE_BUILD_PARALLEL_LEVEL=10 CARGO_BUILD_JOBS=10 yay -S --needed --noconfirm $pkg"; then
+                failed+=("$pkg")
+            fi
+        done
+    fi
+    if ((${#failed[@]})); then
+        printf '%s\n' "${failed[@]}" > "$ROOT/var/log/aurora-aur-failed.txt"
+        echo "Предупреждение: не установлены AUR-пакеты — ${failed[*]}" >&2
+    fi
+
+    # --- DaVinci Resolve helper (автоматическая установка через resolve-update) ---
+    local davinci_helper="$ROOT/home/$LOGIN/install-davinci-resolve.sh"
+    cat > "$davinci_helper" <<'DAVINCI'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+echo "=== Aurora: DaVinci Resolve Installer ==="
+echo "Этот скрипт использует resolve-update для автоматической загрузки"
+echo "и сборки пакета davinci-resolve из AUR."
+echo
+
+# Проверяем наличие resolve-update
+if ! command -v resolve-update >/dev/null 2>&1; then
+    echo "Ошибка: resolve-update не найден в PATH." >&2
+    echo "Установите его: yay -S resolve-update" >&2
+    exit 1
+fi
+
+echo "Запускаю resolve-update... Это может занять 20-60 минут."
+echo "Скрипт скачает ZIP-архив с Blackmagic, подготовит PKGBUILD и соберёт пакет."
+echo
+
+if resolve-update; then
+    echo
+    echo "✅ DaVinci Resolve успешно установлен."
+    echo "   Запустите его из меню приложений или командой: davinci-resolve"
+else
+    echo
+    echo "❌ Не удалось установить DaVinci Resolve автоматически." >&2
+    echo "   Возможные причины:"
+    echo "   - ZIP-архив недоступен через API Blackmagic"
+    echo "   - Ошибка сборки пакета"
+    echo
+    echo "   Ручной способ:"
+    echo "   1. Скачайте DaVinci_Resolve_<версия>_Linux.zip с сайта Blackmagic Design"
+    echo "   2. Поместите ZIP в ~/Downloads"
+    echo "   3. Запустите: yay -S davinci-resolve"
+    echo "   или:"
+    echo "   3. Запустите: resolve-update /путь/к/архиву.zip"
+    exit 1
+fi
+DAVINCI
+    chmod +x "$davinci_helper"
+    arch-chroot "$ROOT" chown "$LOGIN:$LOGIN" "$davinci_helper"
+
+    # Также создаём симлинк для удобства
+    arch-chroot "$ROOT" ln -sf "/home/$LOGIN/install-davinci-resolve.sh" /usr/local/bin/install-davinci-resolve
+
+    rm -f "$ROOT/etc/sudoers.d/99-aurora-aur"
+}
+boot_entries() {
+    local opts
+    opts="root=UUID=$FSID rootfstype=btrfs rootflags=subvol=@ rw rootwait"
+    if ((ENC)); then
+        [[ -n $LUKS_UUID ]] || die 'Нет LUKS UUID.'
+        opts="rd.luks.name=$LUKS_UUID=$MAPPER $opts"
+    fi
+    opts+=' nvidia_drm.modeset=1'
+    mkdir -p "$ROOT/boot/loader/entries"
+    printf 'timeout 8\neditor no\nauto-entries no\n' > "$ROOT/boot/loader/loader.conf"
+    cat > "$ROOT/boot/loader/entries/aurora-99-zen+3-0.conf" <<EOF
+title Aurora $VERSION Performance (linux-zen, 3 boot attempts)
+linux /vmlinuz-linux-zen
+initrd /initramfs-linux-zen.img
+options $opts
+EOF
+    cat > "$ROOT/boot/loader/entries/aurora-10-lts.conf" <<EOF
+title Aurora $VERSION Fallback (linux-lts)
+linux /vmlinuz-linux-lts
+initrd /initramfs-linux-lts.img
+options $opts
+EOF
+    cat > "$ROOT/boot/loader/entries/aurora-00-rescue.conf" <<EOF
+title Aurora LTS - console
+linux /vmlinuz-linux-lts
+initrd /initramfs-linux-lts.img
+options $opts nomodeset systemd.unit=multi-user.target
+EOF
+}
+applications() {
+    local pkg
+    local -a available=() missing=()
+    for pkg in "${EXTRA[@]}"; do
+        if arch-chroot "$ROOT" pacman -Si "$pkg" &>/dev/null; then available+=("$pkg"); else missing+=("$pkg"); fi
+    done
+    if (("${#available[@]}")); then
+        if ! retry arch-chroot "$ROOT" pacman -S --needed --noconfirm "${available[@]}"; then
+            missing+=("${available[@]}")
+        fi
+    fi
+    if (("${#missing[@]}")); then
+        printf '%s\n' "${missing[@]}" > "$ROOT/var/log/aurora-optional.txt"
+        echo "Не подтверждена установка дополнительных пакетов — ${missing[*]}" >&2
+    fi
+    if [[ -f $ROOT/usr/lib/systemd/system/avahi-daemon.service ]]; then
+        arch-chroot "$ROOT" systemctl enable avahi-daemon.service || true
+    fi
+}
+verify() {
+    local file kernel pkgbase
+    for file in EFI/BOOT/BOOTX64.EFI loader/loader.conf loader/entries/aurora-00-rescue.conf; do
+        [[ -s $ROOT/boot/$file ]] || die "Отсутствует $file."
+    done
+    for kernel in linux-zen linux-lts; do
+        local entry
+        case $kernel in
+            linux-zen) entry=aurora-99-zen+3-0.conf ;;
+            linux-lts) entry=aurora-10-lts.conf ;;
+        esac
+        for file in "vmlinuz-$kernel" "initramfs-$kernel.img" "loader/entries/$entry"; do
+            [[ -s $ROOT/boot/$file ]] || die "Отсутствует $file."
+        done
+        arch-chroot "$ROOT" lsinitcpio "/boot/initramfs-$kernel.img" > "$WORK/plan"
+        for pkgbase in "$ROOT"/usr/lib/modules/*/pkgbase; do
+            if [[ -f $pkgbase && $(cat "$pkgbase") == "$kernel" ]]; then
+                cat "${pkgbase%/*}/modules.builtin" >> "$WORK/plan"
+            fi
+        done
+        for file in xhci-pci usb-storage uas nvme ahci vmd btrfs; do
+            grep -Eq "/${file}\\.ko(\\.|$)" "$WORK/plan" || die "Проверь $file в initramfs $kernel."
+        done
+        if ((ENC)); then grep -Fq 'systemd-cryptsetup' "$WORK/plan" || die "Нет cryptsetup в $kernel."; fi
+    done
+    arch-chroot "$ROOT" pacman -Q "${PKG[@]}" >/dev/null
+    arch-chroot "$ROOT" systemctl is-enabled sddm NetworkManager aurora-gpu.service aurora-performance.service aurora-boot-health.service snapper-timeline.timer snapper-cleanup.timer
+    [[ -s $ROOT/etc/fstab ]] || die 'Отсутствует fstab.'
+    [[ -s $ROOT/etc/snapper/configs/root ]] || die 'Отсутствует Snapper root config.'
+    mountpoint -q "$ROOT/.snapshots" || die 'Не смонтирован отдельный @snapshots.'
+    arch-chroot "$ROOT" snapper --no-dbus -c root list >/dev/null || die 'Snapper root config не работает.'
+    [[ -x $ROOT/usr/lib/systemd/system-generators/systemd-bless-boot-generator ]] || die 'Нет systemd-bless-boot-generator для boot counting.'
+    [[ -s $ROOT/etc/pacman.d/hooks/00-aurora-boot-backup.hook && -s $ROOT/etc/pacman.d/hooks/zzz-aurora-post-kernel-update.hook ]] || die 'Не установлены Pacman hooks для резервирования EFI.'
+    [[ -s $ROOT/boot/loader/entries/aurora-99-zen+3-0.conf ]] || die 'Нет counted-записи linux-zen.'
+    [[ -s $ROOT/boot/loader/entries/aurora-10-lts.conf ]] || die 'Нет резервной записи linux-lts.'
+    [[ -s $ROOT/var/lib/aurora/boot-backup-id ]] || die 'Не создана начальная копия EFI.'
+    local initial_backup
+    initial_backup=$(<"$ROOT/var/lib/aurora/boot-backup-id")
+    for file in vmlinuz-linux-zen vmlinuz-linux-lts initramfs-linux-zen.img initramfs-linux-lts.img \
+        loader/loader.conf loader/entries/aurora-10-lts.conf loader/entries/aurora-00-rescue.conf \
+        EFI/BOOT/BOOTX64.EFI kernel-versions.txt; do
+        [[ -s $ROOT/var/lib/aurora/boot-backups/$initial_backup/$file ]] || die "В начальной копии EFI отсутствует $file."
+    done
+    local backup_zen_found=0
+    for file in "$ROOT"/var/lib/aurora/boot-backups/"$initial_backup"/loader/entries/aurora-99-zen*.conf; do
+        [[ -s $file ]] && backup_zen_found=1
+    done
+    (( backup_zen_found )) || die 'В начальной копии EFI отсутствует запись Zen.'
+    arch-chroot "$ROOT" dkms autoinstall || die 'DKMS не смог собрать NVIDIA-модуль.'
+    local module_dir release
+    for module_dir in "$ROOT"/usr/lib/modules/*; do
+        [[ -f "$module_dir/pkgbase" ]] || continue
+        case $(cat "$module_dir/pkgbase") in
+            linux-zen|linux-lts)
+                release=${module_dir##*/}
+                arch-chroot "$ROOT" modinfo -k "$release" nvidia >/dev/null 2>&1 || die "Нет модуля NVIDIA для $release. Проверь nvidia-open-dkms/headers."
+                ;;
+        esac
+    done
+    if arch-chroot "$ROOT" test -x /usr/bin/yay; then
+        echo 'OK: yay установлен'
+    else
+        echo 'WARN: yay не установлен — AUR-обновления недоступны' >&2
+    fi
+    if [[ -s $ROOT/var/log/aurora-aur-failed.txt ]]; then
+        echo 'WARN: часть AUR-пакетов не установлена:' >&2
+        cat "$ROOT/var/log/aurora-aur-failed.txt" >&2
+    fi
+}
+main() {
+    case ${1:-} in
+        --plan) usage; packages; echo "База — ${PKG[*]}"; echo "Дополнительно — ${EXTRA[*]}"; echo 'AUR: yay-bin, ttf-ms-fonts, yandex-browser, yandex-music, onlyoffice-bin, amneziavpn-bin, powershell-bin, monado-git, envision-xr-git, waywallen, waywallen-display, protonup-qt, xpadneo-dkms, game-devices-udev, xrizer-git, xrizer-common-git, cnmatrix, libuvc, openhmd, xr-hardware, openxr-loader-git, portproton, wivrn-dashboard, wivrn-server, python-gevent-eventemitter, resolve-update'; echo 'DaVinci Resolve — автоматически через resolve-update (хелпер ~/install-davinci-resolve.sh)'; echo 'Ядро: linux-zen с 3 попытками; автоматический fallback linux-lts'; echo 'Snapper + snap-pac: timeline, pre/post, синхронные EFI backup snapshots'; echo 'Recovery: офлайн-утилита из Arch Live ISO'; echo 'CPU: performance governor/EPP и boost, если поддерживается'; echo 'Shell: zsh + Oh My Zsh (robbyrussell), KDE ru/eng раскладка, KDE язык ru'; return;;
+        --check|--install) [[ $# == 1 ]] || die 'Лишние аргументы.';;
+        -h|--help|'') usage; return;;
+        *) usage; exit 2;;
+    esac
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'echo "Сбой в строке $LINENO. Установка не завершена." >&2' ERR
+    setfont cyr-sun16 2>/dev/null || :
+    usage
+    preflight
+    if [[ $1 == --check ]]; then echo 'Проверка завершена. Разметка не менялась.'; return; fi
+    net_watchdog_start
+    partition_disk
+    say 'Установка Arch, KDE, linux-zen, NVIDIA DKMS, Snapper и игр'
+    pacstrap_retry -K -C "$CONF" "$ROOT" "${PKG[@]}" || die 'Сбой pacstrap. Проверь зеркала, дату и свободное место.'
+    multilib "$ROOT/etc/pacman.conf"
+    mkdir -p "$ROOT/usr/local/bin"
+    write_fstab
+    configure_snapper
+    configure
+    configure_aur
+    applications
+    boot_entries
+    arch-chroot "$ROOT" /usr/local/sbin/aurora-backup-boot || die 'Не удалось создать начальную копию EFI.'
+    arch-chroot "$ROOT" snapper --no-dbus -c root create --type single --cleanup-algorithm number --description "Aurora $VERSION clean installation baseline" || die 'Не удалось создать начальный снимок Snapper.'
+    verify
+    say "Aurora $VERSION — проверены linux-zen/linux-lts, NVIDIA DKMS, Snapper, boot counting, EFI backup, AUR-пакеты."
+    if [[ -s $ROOT/var/log/aurora-aur-failed.txt ]]; then
+        echo "Не установлены AUR-пакеты (см. /var/log/aurora-aur-failed.txt):"
+        cat "$ROOT/var/log/aurora-aur-failed.txt"
+        echo 'После входа выполни: sudo pacman -Syy && yay -S --needed <пакет>'
+    fi
+    echo 'DaVinci Resolve: после входа запусти ~/install-davinci-resolve.sh для автоматической установки.'
+    echo 'WiVRn Dashboard: после входа открой приложение и запусти мастер Pico 4.'
+    echo 'Snapper: sudo snapper -c root list; ручной снимок: sudo aurora-snapshot "before upgrade".'
+    echo 'CPU: sudo aurora-performance status; режимы: performance / balanced.'
+    echo 'Shell: zsh + oh-my-zsh (тема robbyrussell).'
+    echo 'GPU: aurora-gpu.service автоподхват NVIDIA; Intel/AMD — нативно.'
+    if [[ -s $ROOT/var/log/aurora-optional.txt ]]; then echo 'Список пропущенных pacman-пакетов — /var/log/aurora-optional.txt'; fi
+}
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
