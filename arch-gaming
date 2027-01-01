@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  Aurora OS Installer — универсальная портативная/стационарная установка Arch
+#  Aurora OS Installer v9.0.4 — универсальная портативная/стационарная установка
 #  UEFI + GPT + Btrfs + LUKS2 (опционально) + GRUB + CachyOS kernel + KDE + VR
+#  + Автоматическое решение проблем с интернетом (DNS, зеркала, IPv6, retry)
 # =============================================================================
 set -Eeuo pipefail
+
+VERSION="9.0.4"
 
 # ---------- Цвета ----------
 if [[ -t 1 ]]; then
@@ -40,9 +43,19 @@ USER_PASS=""
 ROOT_PASS=""
 PROFILE_EXTRAS=0
 
+# Сеть
+NET_USE_IPV4_ONLY=0
+NET_DNS_FIXED=0
+NET_STATE_FILE="/tmp/aurora-net-state"
+MIRROR_BENCH_FILE="/tmp/aurora-mirror-bench.txt"
+NET_WATCHDOG_PID=""
+
 # ---------- Cleanup ----------
 cleanup() {
     local rc=$?
+    if [[ -n "$NET_WATCHDOG_PID" ]] && kill -0 "$NET_WATCHDOG_PID" 2>/dev/null; then
+        kill "$NET_WATCHDOG_PID" 2>/dev/null || true
+    fi
     if (( SUCCESS == 0 )); then
         warn "Установка прервана (rc=$rc). Размонтирую..."
         set +e
@@ -74,21 +87,457 @@ ask_yes_no() {
     done
 }
 
-configure_arch_mirrors() {
-    if command -v reflector >/dev/null 2>&1; then
-        info "Настройка зеркал Arch через reflector..."
-        reflector --country Russia --country Germany --country Netherlands \
-            --latest 20 --protocol https --sort rate \
-            --save /etc/pacman.d/mirrorlist || warn "reflector завершился с ошибкой"
-    else
-        info "reflector не установлен — используются зеркала по умолчанию."
+# =============================================================================
+#  СЕТЬ: диагностика, DNS, IPv6, зеркала, retry
+# =============================================================================
+
+# ---------- Проверка DNS ----------
+net_dns_ok() {
+    # Проверяем, резолвится ли archlinux.org
+    if command -v getent >/dev/null 2>&1; then
+        getent hosts archlinux.org >/dev/null 2>&1 && return 0
     fi
+    if command -v nslookup >/dev/null 2>&1; then
+        nslookup archlinux.org >/dev/null 2>&1 && return 0
+    fi
+    # Fallback: пробуем через curl (он сам резолвит)
+    curl -fsSL --max-time 4 --head https://archlinux.org/ >/dev/null 2>&1 && return 0
+    return 1
+}
+
+# ---------- Проверка IPv4 ----------
+net_ipv4_ok() {
+    curl -fsSL --max-time 4 -4 --head https://archlinux.org/ >/dev/null 2>&1
+}
+
+# ---------- Проверка IPv6 ----------
+net_ipv6_ok() {
+    curl -fsSL --max-time 4 -6 --head https://archlinux.org/ >/dev/null 2>&1
+}
+
+# ---------- Проверка HTTPS ----------
+net_https_ok() {
+    curl -fsSL --max-time 5 --head https://archlinux.org/ >/dev/null 2>&1
+}
+
+# ---------- Проверка «интернет вообще есть» ----------
+net_online() {
+    # Пробуем 3 разных адреса, чтобы не зависеть от одного
+    for host in "https://archlinux.org/" "https://mirror.yandex.ru/" "https://1.1.1.1/"; do
+        if curl -fsSL --max-time 4 --head "$host" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---------- Починка DNS ----------
+configure_dns() {
+    step "Проверка DNS"
+
+    if net_dns_ok; then
+        info "DNS работает."
+        return 0
+    fi
+
+    warn "DNS не резолвит — пробую починить."
+
+    # Вариант 1: systemd-resolved
+    if systemctl list-unit-files 2>/dev/null | grep -q '^systemd-resolved.service'; then
+        info "Включаю systemd-resolved с fallback DNS..."
+        mkdir -p /etc/systemd/resolved.conf.d
+        cat > /etc/systemd/resolved.conf.d/99-aurora-dns.conf <<'DNS'
+[Resolve]
+DNS=77.88.8.8 77.88.8.1 1.1.1.1 8.8.8.8
+FallbackDNS=9.9.9.9 8.8.4.4
+DNSOverTLS=opportunistic
+DNSSEC=allow-downgrade
+DNS
+        systemctl restart systemd-resolved 2>/dev/null || true
+        if [[ -L /etc/resolv.conf ]] || [[ ! -e /etc/resolv.conf ]]; then
+            ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+        fi
+        sleep 2
+        if net_dns_ok; then
+            info "DNS починен через systemd-resolved."
+            NET_DNS_FIXED=1
+            return 0
+        fi
+    fi
+
+    # Вариант 2: жёстко прописываем /etc/resolv.conf
+    info "Прописываю /etc/resolv.conf напрямую..."
+    cp /etc/resolv.conf /etc/resolv.conf.aurora-backup 2>/dev/null || true
+    cat > /etc/resolv.conf <<'RESOLV'
+# Aurora DNS fallback (RU + international)
+nameserver 77.88.8.8
+nameserver 77.88.8.1
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+options timeout:2 attempts:2 rotate
+RESOLV
+    sleep 1
+    if net_dns_ok; then
+        info "DNS починен через /etc/resolv.conf."
+        NET_DNS_FIXED=1
+        return 0
+    fi
+
+    warn "DNS всё ещё не работает — возможно, сеть не подключена."
+    return 1
+}
+
+# ---------- Проверка/починка IPv6 ----------
+configure_ipv6() {
+    step "Проверка IPv6"
+
+    if ! net_ipv4_ok; then
+        warn "IPv4 не работает — сеть в целом недоступна."
+        return 1
+    fi
+
+    if net_ipv6_ok; then
+        info "IPv6 работает."
+        return 0
+    fi
+
+    # IPv6 заявлен (в /proc/net/if_inet6), но не работает — отключаем для pacman/curl
+    if [[ -s /proc/net/if_inet6 ]]; then
+        warn "IPv6 есть в системе, но не работает — отключаю для pacman/curl."
+        NET_USE_IPV4_ONLY=1
+        # Для pacman
+        mkdir -p /etc/pacman.d
+        if ! grep -q '^DisableSandbox' /etc/pacman.conf 2>/dev/null; then
+            # pacman не имеет прямой опции IPv4-only, но можно через XferCommand
+            if ! grep -q '^XferCommand' /etc/pacman.conf; then
+                sed -i '/^\[options\]/a XferCommand = /usr/bin/curl -4 -L -C - -f -o %o %u' /etc/pacman.conf
+            fi
+        fi
+        # Для curl — через переменную окружения (не все версии поддерживают, но попробуем)
+        export CURL_HOME="/tmp/aurora-curl-home"
+        mkdir -p "$CURL_HOME"
+        cat > "$CURL_HOME/.curlrc" <<'CURLRC'
+-4
+CURLRC
+        info "IPv4-only режим включён (XferCommand + ~/.curlrc)."
+    else
+        info "IPv6 не сконфигурирован — уже IPv4-only."
+    fi
+    return 0
+}
+
+# ---------- Полная диагностика сети ----------
+net_health_check() {
+    step "Диагностика сети"
+
+    if net_online; then
+        info "Интернет доступен."
+    else
+        warn "Интернет НЕ доступен — проверь кабель/Wi-Fi."
+        return 1
+    fi
+
+    configure_dns || warn "DNS не починен — продолжаем, но возможны проблемы."
+    configure_ipv6 || warn "IPv6 не проверен."
+
+    # Сохраняем состояние
+    {
+        echo "NET_USE_IPV4_ONLY=$NET_USE_IPV4_ONLY"
+        echo "NET_DNS_FIXED=$NET_DNS_FIXED"
+    } > "$NET_STATE_FILE"
+
+    return 0
+}
+
+# ---------- Замер скорости зеркала ----------
+# Возвращает скорость в KB/s (целое число). 0 = зеркало недоступно.
+mirror_speed_kbps() {
+    local url="$1"
+    local probe="${url//\$repo/core}"
+    probe="${probe//\$arch/x86_64}"
+    # core.db — обычно 2-5 МБ, идеально для замера
+    local db_url="${probe%/}/core.db"
+
+    local curl_opts=(-fsSL --max-time 8 --connect-timeout 3 -o /dev/null -w '%{speed_download}')
+    if (( NET_USE_IPV4_ONLY == 1 )); then
+        curl_opts+=(-4)
+    fi
+
+    local speed
+    speed="$(curl "${curl_opts[@]}" "$db_url" 2>/dev/null || echo 0)"
+    # curl возвращает байты/сек; переводим в KB/s
+    speed="${speed%%.*}"
+    [[ "$speed" =~ ^[0-9]+$ ]] || speed=0
+    echo $(( speed / 1024 ))
+}
+
+# ---------- Замер всех зеркал + сортировка ----------
+mirror_benchmark() {
+    local mirrorlist="${1:-/etc/pacman.d/mirrorlist}"
+    local out_file="${2:-$MIRROR_BENCH_FILE}"
+
+    step "Замер скорости зеркал (это займёт ~30-60 секунд)"
+
+    local -a servers=()
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^Server[[:space:]]*=[[:space:]]*(.+)$ ]]; then
+            servers+=("${BASH_REMATCH[1]}")
+        fi
+    done < "$mirrorlist"
+
+    if (( ${#servers[@]} == 0 )); then
+        warn "В mirrorlist нет серверов — пропускаю замер."
+        return 1
+    fi
+
+    # Ограничиваем до 15 серверов (первый — Яндекс, если есть)
+    local -a to_test=("${servers[@]:0:15}")
+
+    : > "$out_file"
+    local idx=0
+    local total="${#to_test[@]}"
+    for url in "${to_test[@]}"; do
+        idx=$((idx + 1))
+        printf "  [%2d/%2d] %-60s " "$idx" "$total" "${url:0:60}"
+        local kbps
+        kbps="$(mirror_speed_kbps "$url")"
+        if (( kbps > 0 )); then
+            printf "%6d KB/s\n" "$kbps"
+            echo "$kbps|$url" >> "$out_file"
+        else
+            printf "  FAIL\n"
+        fi
+    done
+
+    if [[ ! -s "$out_file" ]]; then
+        warn "Ни одно зеркало не ответило — оставляю текущий mirrorlist."
+        return 1
+    fi
+
+    # Сортируем по убыванию скорости
+    sort -t'|' -k1,1nr -o "$out_file" "$out_file"
+
+    info "Топ-5 зеркал по скорости:"
+    head -n 5 "$out_file" | while IFS='|' read -r kbps url; do
+        echo "    ${kbps} KB/s — $url"
+    done
+
+    return 0
+}
+
+# ---------- Применить результаты замера к mirrorlist ----------
+mirror_apply_benchmark() {
+    local mirrorlist="${1:-/etc/pacman.d/mirrorlist}"
+    local bench_file="${2:-$MIRROR_BENCH_FILE}"
+
+    [[ -s "$bench_file" ]] || return 1
+
+    local tmp="${mirrorlist}.aurora-tmp"
+    {
+        echo "## Aurora: зеркала, отсортированные по скорости ($(date '+%F %T'))"
+        while IFS='|' read -r kbps url; do
+            echo "# ${kbps} KB/s"
+            echo "Server = $url"
+        done < "$bench_file"
+    } > "$tmp"
+
+    mv "$tmp" "$mirrorlist"
+    info "mirrorlist обновлён по результатам замера."
+    return 0
+}
+
+# ---------- Ротация зеркал (сдвиг вниз) ----------
+mirror_rotate() {
+    local mirrorlist="${1:-/etc/pacman.d/mirrorlist}"
+    local tmp="${mirrorlist}.aurora-rot"
+
+    # Берём первый Server, переносим в конец
+    local first_url
+    first_url="$(grep -m1 '^Server' "$mirrorlist" | sed -E 's/^Server[[:space:]]*=[[:space:]]*//')"
+    [[ -n "$first_url" ]] || return 1
+
+    grep -v '^Server' "$mirrorlist" > "$tmp"
+    grep '^Server' "$mirrorlist" | tail -n +2 >> "$tmp"
+    echo "Server = $first_url" >> "$tmp"
+    mv "$tmp" "$mirrorlist"
+    return 0
+}
+
+# ---------- pacman с retry и ротацией зеркал ----------
+pacman_retry() {
+    local max_attempts="${PACMAN_RETRY_MAX:-4}"
+    local attempt=1
+    local rc=0
+
+    while (( attempt <= max_attempts )); do
+        if pacman "$@"; then
+            return 0
+        fi
+        rc=$?
+        warn "pacman завершился с кодом $rc (попытка $attempt/$max_attempts)."
+
+        if (( attempt < max_attempts )); then
+            # Проверяем связь
+            if ! net_online; then
+                warn "Интернет пропал — жду 5 секунд и пробую снова..."
+                sleep 5
+                configure_dns >/dev/null 2>&1 || true
+            fi
+            # Ротация зеркал
+            info "Ротация зеркал (первое → в конец)..."
+            mirror_rotate /etc/pacman.d/mirrorlist || true
+            sleep 2
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    warn "pacman не удался после $max_attempts попыток."
+    return $rc
+}
+
+# ---------- pacstrap с retry ----------
+pacstrap_retry() {
+    local max_attempts="${PACSTRAP_RETRY_MAX:-3}"
+    local attempt=1
+    local rc=0
+
+    while (( attempt <= max_attempts )); do
+        if pacstrap "$@"; then
+            return 0
+        fi
+        rc=$?
+        warn "pacstrap завершился с кодом $rc (попытка $attempt/$max_attempts)."
+
+        if (( attempt < max_attempts )); then
+            if ! net_online; then
+                warn "Интернет пропал — жду и чиню DNS..."
+                sleep 5
+                configure_dns >/dev/null 2>&1 || true
+            fi
+            info "Ротация зеркал перед повтором pacstrap..."
+            mirror_rotate /etc/pacman.d/mirrorlist || true
+            sleep 3
+        fi
+        attempt=$((attempt + 1))
+    done
+
+    warn "pacstrap не удался после $max_attempts попыток."
+    return $rc
+}
+
+# ---------- Фоновый watchdog ----------
+net_watchdog_start() {
+    (
+        while true; do
+            sleep 30
+            if ! net_online; then
+                echo "[watchdog] $(date '+%T') — интернет пропал, чиню DNS..." >&2
+                configure_dns >/dev/null 2>&1 || true
+            fi
+        done
+    ) &
+    NET_WATCHDOG_PID=$!
+    info "Фоновый watchdog сети запущен (PID $NET_WATCHDOG_PID)."
+}
+
+net_watchdog_stop() {
+    if [[ -n "$NET_WATCHDOG_PID" ]] && kill -0 "$NET_WATCHDOG_PID" 2>/dev/null; then
+        kill "$NET_WATCHDOG_PID" 2>/dev/null || true
+        wait "$NET_WATCHDOG_PID" 2>/dev/null || true
+    fi
+    NET_WATCHDOG_PID=""
+}
+
+# =============================================================================
+#  Настройка зеркал Arch (Россия + ближние страны + Яндекс)
+# =============================================================================
+YANDEX_MIRROR="https://mirror.yandex.ru/archlinux/\$repo/os/\$arch"
+
+mirror_alive() {
+    local url="$1"
+    local probe="${url//\$repo/core}"
+    probe="${probe//\$arch/x86_64}"
+    local curl_opts=(-fsSL --max-time 5 --head)
+    (( NET_USE_IPV4_ONLY == 1 )) && curl_opts+=(-4)
+    curl "${curl_opts[@]}" "$probe" >/dev/null 2>&1
+}
+
+configure_arch_mirrors() {
+    local mirrorlist="/etc/pacman.d/mirrorlist"
+    local tmp_list="/tmp/aurora-mirrorlist.$$"
+    : > "$tmp_list"
+
+    # ---------- 1. Яндекс (приоритет) ----------
+    if mirror_alive "$YANDEX_MIRROR"; then
+        info "Яндекс-зеркало доступно — ставим первым."
+        {
+            echo "## Russia — Yandex (priority)"
+            echo "Server = $YANDEX_MIRROR"
+            echo
+        } >> "$tmp_list"
+    else
+        warn "Яндекс-зеркало недоступно — пропускаем."
+    fi
+
+    # ---------- 2. reflector: РФ + ближние страны ----------
+    if command -v reflector >/dev/null 2>&1; then
+        info "Автоподбор зеркал через reflector (RU/BY/KZ, HTTPS, sort rate)..."
+        local refl_out="/tmp/aurora-reflector.$$"
+        if reflector \
+            --country Russia \
+            --country Belarus \
+            --country Kazakhstan \
+            --protocol https \
+            --latest 30 \
+            --sort rate \
+            --fastest 10 \
+            --age 12 \
+            --save "$refl_out" 2>/dev/null && [[ -s "$refl_out" ]]; then
+            {
+                echo "## Russia + neighbors — reflector (auto, sorted by rate)"
+                grep -E '^Server\s*=' "$refl_out" || true
+                echo
+            } >> "$tmp_list"
+            rm -f "$refl_out"
+        else
+            warn "reflector не дал результата — используем статический список."
+            rm -f "$refl_out"
+        fi
+    else
+        warn "reflector не установлен — используем статический список."
+    fi
+
+    # ---------- 3. Статический fallback ----------
+    if ! grep -q '^Server' "$tmp_list"; then
+        info "Статический fallback-список зеркал (RU + международные)."
+        cat >> "$tmp_list" <<'STATIC_MIRRORS'
+## Russia — static fallback
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.kpfu.ru/archlinux/$repo/os/$arch
+Server = https://mirror.sitiriti.name/archlinux/$repo/os/$arch
+Server = https://mirror.truenetwork.ru/archlinux/$repo/os/$arch
+
+## International fallback
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+STATIC_MIRRORS
+    fi
+
+    # ---------- 4. Установка ----------
+    if [[ -s "$tmp_list" ]]; then
+        cp "$tmp_list" "$mirrorlist"
+        info "mirrorlist обновлён ($(grep -c '^Server' "$mirrorlist") серверов)."
+    else
+        warn "Пустой mirrorlist — оставляем оригинал."
+    fi
+    rm -f "$tmp_list"
 }
 
 # =============================================================================
 #  ЭТАП 1: Проверки окружения
 # =============================================================================
-step "Проверка окружения"
+step "Проверка окружения (Aurora v$VERSION)"
 
 [[ $EUID -eq 0 ]] || die "Запусти скрипт от root: sudo bash $0"
 [[ -d /sys/firmware/efi ]] || die "Система загружена не в UEFI-режиме."
@@ -96,6 +545,14 @@ command -v pacstrap >/dev/null || die "Нет pacstrap — запусти из A
 command -v parted >/dev/null || die "Нет parted."
 command -v mkfs.btrfs >/dev/null || die "Нет mkfs.btrfs."
 command -v cryptsetup >/dev/null || die "Нет cryptsetup."
+
+# ---------- Сеть: диагностика ----------
+if ! net_health_check; then
+    die "Нет интернета. Подключи сеть (Wi-Fi через iwctl / кабель) и перезапусти."
+fi
+
+# ---------- Фоновый watchdog ----------
+net_watchdog_start
 
 # ---------- Выбор диска ----------
 step "Выбор целевого диска"
@@ -219,18 +676,26 @@ mount -o noatime,compress=zstd:3,subvol=@var_cache  "$ROOT_DEV" "$MOUNT_ROOT/var
 mount "$PART_EFI" "$MOUNT_ROOT/boot"
 
 # =============================================================================
-#  ЭТАП 3: pacstrap
+#  ЭТАП 3: pacstrap (с автопочинкой сети)
 # =============================================================================
 step "Базовые пакеты (pacstrap)"
 configure_arch_mirrors
-pacman -Syy --noconfirm
 
-pacstrap -K "$MOUNT_ROOT" \
+# Замер скорости зеркал (только если их > 1)
+if (( $(grep -c '^Server' /etc/pacman.d/mirrorlist) > 1 )); then
+    if mirror_benchmark /etc/pacman.d/mirrorlist "$MIRROR_BENCH_FILE"; then
+        mirror_apply_benchmark /etc/pacman.d/mirrorlist "$MIRROR_BENCH_FILE"
+    fi
+fi
+
+pacman_retry -Syy --noconfirm
+
+pacstrap_retry -K "$MOUNT_ROOT" \
     base base-devel linux linux-firmware linux-headers \
     btrfs-progs grub efibootmgr os-prober \
     networkmanager sudo vim nano zsh git curl wget \
     terminus-font amd-ucode intel-ucode \
-    cryptsetup dkms mkinitcpio
+    cryptsetup dkms mkinitcpio reflector
 
 # =============================================================================
 #  ЭТАП 4: Настройка target
@@ -267,6 +732,70 @@ info()  { echo "[INFO] $*"; }
 warn()  { echo "[WARN] $*" >&2; }
 die()   { echo "[ERR ] $*" >&2; exit 1; }
 step()  { echo; echo "==> $*"; }
+
+# ---------- Сеть внутри chroot ----------
+net_online_chroot() {
+    for host in "https://archlinux.org/" "https://mirror.yandex.ru/" "https://1.1.1.1/"; do
+        curl -fsSL --max-time 4 --head "$host" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+configure_dns_chroot() {
+    if curl -fsSL --max-time 4 --head https://archlinux.org/ >/dev/null 2>&1; then
+        return 0
+    fi
+    warn "DNS в chroot не резолвит — прописываю /etc/resolv.conf."
+    cat > /etc/resolv.conf <<'RESOLV'
+nameserver 77.88.8.8
+nameserver 77.88.8.1
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+options timeout:2 attempts:2 rotate
+RESOLV
+    sleep 1
+    curl -fsSL --max-time 4 --head https://archlinux.org/ >/dev/null 2>&1
+}
+
+mirror_rotate_chroot() {
+    local mirrorlist="${1:-/etc/pacman.d/mirrorlist}"
+    local tmp="${mirrorlist}.aurora-rot"
+    local first_url
+    first_url="$(grep -m1 '^Server' "$mirrorlist" | sed -E 's/^Server[[:space:]]*=[[:space:]]*//')"
+    [[ -n "$first_url" ]] || return 1
+    grep -v '^Server' "$mirrorlist" > "$tmp"
+    grep '^Server' "$mirrorlist" | tail -n +2 >> "$tmp"
+    echo "Server = $first_url" >> "$tmp"
+    mv "$tmp" "$mirrorlist"
+    return 0
+}
+
+pacman_retry_chroot() {
+    local max_attempts="${PACMAN_RETRY_MAX:-4}"
+    local attempt=1
+    local rc=0
+    while (( attempt <= max_attempts )); do
+        if pacman "$@"; then
+            return 0
+        fi
+        rc=$?
+        warn "pacman в chroot: код $rc (попытка $attempt/$max_attempts)."
+        if (( attempt < max_attempts )); then
+            if ! net_online_chroot; then
+                warn "Интернет в chroot пропал — чиню DNS, жду..."
+                sleep 5
+                configure_dns_chroot || true
+            fi
+            mirror_rotate_chroot /etc/pacman.d/mirrorlist || true
+            sleep 2
+        fi
+        attempt=$((attempt + 1))
+    done
+    warn "pacman в chroot не удался после $max_attempts попыток."
+    return $rc
+}
+
+configure_dns_chroot || warn "DNS в chroot не починен."
 
 # ---------- Пользователь ----------
 : "${AURORA_USER:?AURORA_USER не задан}"
@@ -314,6 +843,71 @@ sed -i -E 's/^#?ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
 sed -i -E 's/^#?VerbosePkgLists/VerbosePkgLists/' /etc/pacman.conf
 sed -i -E 's/^#?CheckSpace/CheckSpace/' /etc/pacman.conf
 
+# ---------- Зеркала Arch внутри target ----------
+configure_target_mirrors() {
+    local mirrorlist="/etc/pacman.d/mirrorlist"
+    local tmp_list="/tmp/aurora-target-mirrorlist.$$"
+    local yandex='https://mirror.yandex.ru/archlinux/$repo/os/$arch'
+    local probe_url="https://mirror.yandex.ru/archlinux/core/os/x86_64/"
+    : > "$tmp_list"
+
+    if curl -fsSL --max-time 5 --head "$probe_url" >/dev/null 2>&1; then
+        {
+            echo "## Russia — Yandex (priority)"
+            echo "Server = $yandex"
+            echo
+        } >> "$tmp_list"
+        info "Яндекс-зеркало добавлено первым."
+    else
+        warn "Яндекс-зеркало недоступно внутри target — пропускаем."
+    fi
+
+    if command -v reflector >/dev/null 2>&1; then
+        local refl_out="/tmp/aurora-target-reflector.$$"
+        if reflector \
+            --country Russia \
+            --country Belarus \
+            --country Kazakhstan \
+            --protocol https \
+            --latest 30 \
+            --sort rate \
+            --fastest 10 \
+            --age 12 \
+            --save "$refl_out" 2>/dev/null && [[ -s "$refl_out" ]]; then
+            {
+                echo "## Russia + neighbors — reflector (auto, sorted by rate)"
+                grep -E '^Server\s*=' "$refl_out" || true
+                echo
+            } >> "$tmp_list"
+            rm -f "$refl_out"
+        else
+            rm -f "$refl_out"
+        fi
+    fi
+
+    if ! grep -q '^Server' "$tmp_list"; then
+        cat >> "$tmp_list" <<'STATIC_MIRRORS'
+## Russia — static fallback
+Server = https://mirror.yandex.ru/archlinux/$repo/os/$arch
+Server = https://mirror.kpfu.ru/archlinux/$repo/os/$arch
+Server = https://mirror.sitiriti.name/archlinux/$repo/os/$arch
+Server = https://mirror.truenetwork.ru/archlinux/$repo/os/$arch
+
+## International fallback
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+Server = https://mirrors.kernel.org/archlinux/$repo/os/$arch
+STATIC_MIRRORS
+    fi
+
+    if [[ -s "$tmp_list" ]]; then
+        cp "$tmp_list" "$mirrorlist"
+        info "Target mirrorlist обновлён ($(grep -c '^Server' "$mirrorlist") серверов)."
+    fi
+    rm -f "$tmp_list"
+}
+configure_target_mirrors
+
 # ---------- CachyOS bootstrap ----------
 CACHY_BOOTSTRAP_OK=0
 CACHY_BOOTSTRAP_DIR="/tmp/cachy-bootstrap"
@@ -359,10 +953,10 @@ CACHY_REPO
 Server = https://mirror.cachyos.org/repo/$arch/$repo
 Server = https://cdn-1.cachyos.org/repo/$arch/$repo
 CACHY_MIRRORS
-    pacman -Syy --noconfirm || true
+    pacman_retry_chroot -Syy --noconfirm || true
 fi
 
-pacman -Syu --noconfirm || warn "Syu завершился с предупреждениями (продолжаем)."
+pacman_retry_chroot -Syu --noconfirm || warn "Syu завершился с предупреждениями (продолжаем)."
 
 # ---------- install_group ----------
 record_failure() {
@@ -387,13 +981,13 @@ install_group() {
     done
     ((${#available[@]})) || return 0
 
-    if pacman -S --needed --noconfirm "${available[@]}"; then
+    if pacman_retry_chroot -S --needed --noconfirm "${available[@]}"; then
         return 0
     fi
 
     warn "  Групповая установка не удалась — пробую по одному..."
     for pkg in "${available[@]}"; do
-        if ! pacman -S --needed --noconfirm "$pkg"; then
+        if ! pacman_retry_chroot -S --needed --noconfirm "$pkg"; then
             warn "  Не удалось установить: $pkg"
             record_failure "$PACMAN_FAILED_FILE" "$pkg"
         fi
@@ -423,7 +1017,6 @@ install_group "KDE Plasma + system" \
     firewalld ufw \
     zram-generator
 
-# [FIX 2] — убираем безусловную установку discord/telegram/firefox/flatpak
 install_group "Базовые утилиты" wireguard-tools
 
 # ---------- zram ----------
@@ -440,16 +1033,12 @@ printf 'uinput\n' > /etc/modules-load.d/aurora-uinput.conf
 # ---------- mkinitcpio ----------
 AURORA_ENCRYPTED="${AURORA_ENCRYPTED:-0}"
 if [[ "$AURORA_ENCRYPTED" == "1" ]]; then
-    # [FIX 10] защита AURORA_LUKS_UUID
     : "${AURORA_LUKS_UUID:?AURORA_LUKS_UUID не задан при шифровании}"
-
-    # [FIX 4] HOOKS с kms, без лишнего keyboard
     sed -i -E 's/^HOOKS=.*/HOOKS=(base systemd microcode modconf kms sd-vconsole block sd-encrypt filesystems fsck)/' /etc/mkinitcpio.conf
 else
     sed -i -E 's/^HOOKS=.*/HOOKS=(base systemd microcode modconf kms sd-vconsole block filesystems fsck)/' /etc/mkinitcpio.conf
 fi
 
-# [FIX 5] MODULES — только контроллеры/хранилище
 sed -i -E 's/^MODULES=.*/MODULES=(xhci_pci nvme nvme_core)/' /etc/mkinitcpio.conf
 sed -i -E 's/^COMPRESSION=.*/COMPRESSION="zstd"/' /etc/mkinitcpio.conf
 
@@ -564,7 +1153,6 @@ fi
 step "Настройка snapper"
 snapper -c root create-config / || die "snapper create-config failed"
 
-# [FIX 7] безопасное удаление subvolume
 if btrfs subvolume show /.snapshots >/dev/null 2>&1; then
     btrfs subvolume delete /.snapshots
 fi
@@ -605,7 +1193,6 @@ chown "$AURORA_USER:$AURORA_USER" "$USER_HOME/.zshrc"
 
 # ---------- KDE конфиг ----------
 if command -v kwriteconfig6 >/dev/null 2>&1; then
-    # [FIX 13] явный PATH
     runuser -u "$AURORA_USER" -- env HOME="$USER_HOME" PATH="/usr/bin:/bin" \
         kwriteconfig6 --file kdeglobals --group KDE --key SingleClick false || true
 fi
@@ -644,7 +1231,6 @@ mkinitcpio -P
 
 # ---------- Сервисы ----------
 step "Включение сервисов"
-# [FIX 12] безопасное включение
 for svc in NetworkManager bluetooth avahi-daemon sddm fstrim.timer \
            snapper-timeline.timer snapper-cleanup.timer grub-btrfsd.service; do
     systemctl enable "$svc" 2>/dev/null || warn "Не удалось включить $svc"
@@ -701,14 +1287,12 @@ arch-chroot "$MOUNT_ROOT" grub-mkconfig -o /boot/grub/grub.cfg
 
 # ---------- EFI NVRAM ----------
 step "Создание EFI-записи"
-# [FIX 8] вычисляем номер EFI-раздела
 EFI_PARTNUM="$(lsblk -no PARTN "$PART_EFI" | tr -d ' ')"
 [[ -n "$EFI_PARTNUM" ]] || EFI_PARTNUM="1"
 efibootmgr --create --disk "$DISK" --part "$EFI_PARTNUM" \
     --label "Arch Linux" --loader '\EFI\Aurora\grubx64.efi' \
     || warn "efibootmgr --create завершился с ошибкой."
 
-# [FIX 11] надёжный парсинг BootOrder
 NEW_NUM="$(efibootmgr | awk '/^Boot[0-9A-F]{4}/ && /Arch Linux/ {gsub(/^Boot/,"",$1); gsub(/\*/,"",$1); print $1; exit}')"
 if [[ -n "$NEW_NUM" ]]; then
     REST="$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -v "^${NEW_NUM}$" | paste -sd, -)"
@@ -734,7 +1318,6 @@ arch-chroot "$MOUNT_ROOT" findmnt --verify --tab-file /etc/fstab \
 # ---------- reinstall.sh ----------
 REINSTALL_IN_CHROOT="/home/${USERNAME}/reinstall.sh"
 
-# [FIX 1] правильная проверка наличия неустановленных пакетов
 if arch-chroot "$MOUNT_ROOT" test -s /var/log/aurora/pacman-failed.txt \
    || arch-chroot "$MOUNT_ROOT" test -s /var/log/aurora/aur-failed.txt; then
     echo
@@ -756,6 +1339,7 @@ fi
 #  ЭТАП 7: Завершение
 # =============================================================================
 step "Завершение"
+net_watchdog_stop
 sync
 umount -R "$MOUNT_ROOT" || true
 if mountpoint -q "$TOP_MOUNT"; then umount "$TOP_MOUNT" || true; fi
@@ -767,6 +1351,6 @@ fi
 SUCCESS=1
 echo
 echo "${C_BLD}${C_GRN}=================================================="
-echo "  Установка Aurora OS завершена успешно!"
+echo "  Установка Aurora OS v$VERSION завершена успешно!"
 echo "  Перезагрузи систему и выбери 'Arch Linux' в меню."
 echo "==================================================${C_RST}"
