@@ -5,6 +5,7 @@
 # WARNING: --install erases the selected disk. --resume never repartitions or formats.
 
 set -Eeuo pipefail
+setfont cyr-sun16 2>/dev/null || true
 umask 022
 export LC_ALL=C.UTF-8
 
