@@ -1,5 +1,5 @@
 # Arch-Linux-USB
-# Aurora — Arch Gaming Installer
+# Arch Gaming Installer
 
 Автоустановка игровой Arch Linux (UEFI/GPT): ядро CachyOS, KDE Plasma, NVIDIA, Btrfs+Snapper, Steam, PortProton, WiVRn (Pico 4), CUDA, русский язык.
 
